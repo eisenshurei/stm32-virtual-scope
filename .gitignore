@@ -1,0 +1,33 @@
+# Build outputs (STM32 firmware)
+firmware/build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.su
+
+# Keil / IDE
+*.uvguix.*
+*.uvoptx
+*.scvd
+Objects/
+Listings/
+.vscode/
+.idea/
+
+# Python host
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# OS / misc
+.DS_Store
+Thumbs.db
+*.log
