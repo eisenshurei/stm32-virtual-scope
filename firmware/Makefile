@@ -12,7 +12,9 @@ SIZE    := $(TOOLCHAIN_BIN)arm-none-eabi-size
 
 # Flasher (pyOCD via Python launcher on Windows; override with PYOCD=pyocd on Linux/macOS)
 PYOCD        ?= py -3.12 -m pyocd
-PYOCD_TARGET ?= stm32f103rc
+PYOCD_TARGET ?= stm32f103c8
+PYOCD_PACK   ?= C:/Keil_v5/ARM/Pack/.Download/Keil.STM32F1xx_DFP.2.2.0.pack
+PYOCD_FLAGS  := $(if $(wildcard $(PYOCD_PACK)),--pack $(PYOCD_PACK),)
 
 # MCU & Defines
 CPU     := -mcpu=cortex-m3 -mthumb
@@ -77,7 +79,7 @@ size: $(BUILD_DIR)/$(TARGET).elf
 	$(SIZE) $<
 
 flash: $(BUILD_DIR)/$(TARGET).hex
-	$(PYOCD) flash -t $(PYOCD_TARGET) $<
+	$(PYOCD) flash $(PYOCD_FLAGS) -t $(PYOCD_TARGET) $<
 
 clean:
 	rm -rf $(BUILD_DIR)
