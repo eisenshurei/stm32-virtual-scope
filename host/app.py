@@ -191,6 +191,15 @@ class ScopeWindow(QtWidgets.QMainWindow):
     def _is_mock(self) -> bool:
         return self.source_combo.currentIndex() == 0
 
+    def _reset_stream_stats(self) -> None:
+        self._last_seq = None
+        self._dropped_frames = 0
+        while not self._serial_queue.empty():
+            try:
+                self._serial_queue.get_nowait()
+            except queue.Empty:
+                break
+
     def _on_source_changed(self) -> None:
         mock = self._is_mock()
         for w in (self.port_combo, self.baud_combo, self.refresh_btn, self.connect_btn):
@@ -199,6 +208,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             w.setEnabled(mock)
         if mock and self._serial is not None:
             self._disconnect_serial()
+        self._reset_stream_stats()
 
     def _refresh_ports(self) -> None:
         self.port_combo.clear()
@@ -217,6 +227,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("No serial port selected.", 3000)
             return
         try:
+            self._reset_stream_stats()
             baud = int(self.baud_combo.currentData())
             self._serial = SerialSource(
                 port=port,
@@ -320,11 +331,15 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self._render_frame(frame)
 
     def _render_frame(self, frame: AnalogFrame) -> None:
-        if self._last_seq is not None:
-            expected = (self._last_seq + 1) & 0xFF
-            if frame.seq != expected:
-                self._dropped_frames += (frame.seq - expected) & 0xFF
-        self._last_seq = frame.seq
+        if self._serial is not None:
+            dropped = self._serial.dropped_frames
+        else:
+            if self._last_seq is not None:
+                expected = (self._last_seq + 1) & 0xFF
+                if frame.seq != expected:
+                    self._dropped_frames += (frame.seq - expected) & 0xFF
+            self._last_seq = frame.seq
+            dropped = self._dropped_frames
 
         volts = raw_to_volts(frame.samples_raw)
         display_len = min(512, volts.size)
@@ -358,7 +373,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             f"Freq: {freq_str}  |  Vpp: {meas.v_pp:.3f} V  |  "
             f"Vmax: {meas.v_max:.3f} V  |  Vmin: {meas.v_min:.3f} V  |  "
             f"Vavg: {meas.v_avg:.3f} V  |  Trig: {trig_str}  |  "
-            f"FPS: {self._current_fps:4.1f}  |  Drop: {self._dropped_frames}"
+            f"FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
         )
 
     def closeEvent(self, event) -> None:  # type: ignore[override]

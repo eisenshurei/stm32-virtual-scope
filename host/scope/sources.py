@@ -16,8 +16,22 @@ from .protocol import AnalogFrame, FrameParser, encode_analog_frame
 WaveformKind = Literal["sine", "triangle", "square"]
 
 
+def _port_priority(port_info) -> tuple[int, str]:
+    """Rank real USB-to-UART adapters (CH340, CP210x, FTDI, STLink) ahead of Bluetooth ports."""
+    desc = f"{getattr(port_info, 'description', '')} {getattr(port_info, 'hwid', '')}".upper()
+    device = getattr(port_info, "device", "")
+    if "BLUETOOTH" in desc or "蓝牙" in desc or "BTHENUM" in desc:
+        return (3, device)
+    if any(k in desc for k in ("CH340", "CH341", "CP210", "FTDI", "STLINK", "USB-SERIAL", "USB SERIAL")):
+        return (0, device)
+    if "USB" in desc:
+        return (1, device)
+    return (2, device)
+
+
 def list_serial_ports() -> list[str]:
-    return [p.device for p in serial.tools.list_ports.comports()]
+    ports = sorted(serial.tools.list_ports.comports(), key=_port_priority)
+    return [p.device for p in ports]
 
 
 class MockSource:
@@ -81,6 +95,8 @@ class SerialSource:
         self.on_frame = on_frame
         self.on_error = on_error
         self.parser = FrameParser()
+        self.dropped_frames = 0
+        self._last_seq: Optional[int] = None
 
         self._ser: Optional[serial.Serial] = None
         self._stop_evt = threading.Event()
@@ -111,6 +127,11 @@ class SerialSource:
                 chunk = self._ser.read(4096)
                 if chunk:
                     for frame in self.parser.feed(chunk):
+                        if self._last_seq is not None:
+                            expected = (self._last_seq + 1) & 0xFF
+                            if frame.seq != expected:
+                                self.dropped_frames += (frame.seq - expected) & 0xFF
+                        self._last_seq = frame.seq
                         if self.on_frame:
                             self.on_frame(frame)
             except serial.SerialException as exc:

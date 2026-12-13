@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
 from scope.protocol import FrameParser, crc16_ccitt, encode_analog_frame
-from scope.sources import MockSource
+from scope.sources import MockSource, _port_priority
 
 
 class ProtocolAndDspTests(unittest.TestCase):
@@ -64,6 +65,15 @@ class ProtocolAndDspTests(unittest.TestCase):
         freqs, mag_db = compute_fft(volts, frame.sample_rate_hz)
         peak_freq = freqs[int(np.argmax(mag_db))]
         self.assertLess(abs(peak_freq - 1000.0), 120.0)
+
+    def test_usb_serial_port_prioritized_over_bluetooth(self) -> None:
+        ports = [
+            SimpleNamespace(device="COM4", description="蓝牙链接上的标准串行 (COM4)", hwid="BTHENUM\\..."),
+            SimpleNamespace(device="COM3", description="Standard Serial over Bluetooth link (COM3)", hwid="BTHENUM\\..."),
+            SimpleNamespace(device="COM5", description="USB-SERIAL CH340 (COM5)", hwid="USB\\VID_1A86&PID_7523"),
+        ]
+        ordered = [p.device for p in sorted(ports, key=_port_priority)]
+        self.assertEqual(ordered[0], "COM5")
 
 
 if __name__ == "__main__":
