@@ -9,11 +9,17 @@
 #define SCOPE_SOF_RX_1          0xAAu
 
 #define SCOPE_FRAME_ANALOG      0x01u
+#define SCOPE_FRAME_LOGIC       0x02u
 
 #define SCOPE_CMD_SET_RATE      0x01u
 #define SCOPE_CMD_SINGLE        0x02u
 #define SCOPE_CMD_START_CONT    0x03u
 #define SCOPE_CMD_STOP          0x04u
+#define SCOPE_CMD_SET_MODE      0x05u
+
+#define SCOPE_MODE_OSC          0x00u
+#define SCOPE_MODE_LOGIC        0x01u
+#define SCOPE_MODE_LOGIC_DEMO   0x02u
 
 #define SCOPE_CMD_MAX_ARG       16u
 

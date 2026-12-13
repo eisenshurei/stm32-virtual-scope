@@ -1,6 +1,6 @@
-# Binary Frame Protocol (v0.1)
+# Binary Frame Protocol (v0.2)
 
-Used between the STM32F103C8T6 firmware and the Python host over UART (`921600 bps` default; `115200 bps` also supported for bring-up; upgradable to USB CDC without changing the framing).
+Used between the STM32F103C8T6 firmware and the Python host over UART (`921600 bps` default; `115200 bps` also supported for bring-up; upgradable to USB CDC without changing the framing). Backward-compatible with v0.1.
 
 All multi-byte integers are **little-endian**.
 
@@ -28,6 +28,26 @@ Voltage conversion on host:
 
 $$V = \frac{\text{raw}}{4095} \times 3.3\text{ V}$$
 
+## 2.5. MCU → PC: 8-Channel Logic Analyzer Frame (v0.2)
+
+Uses the exact same header layout as the Analog Waveform Frame, distinguished by `TYPE = 0x02`:
+
+| Offset | Size (bytes) | Field | Description |
+|---|---|---|---|
+| 0 | 2 | `SOF` | Fixed magic `0xAA 0x55` |
+| 2 | 1 | `TYPE` | `0x02` = 8-channel logic capture block |
+| 3 | 1 | `SEQ` | Wrapping sequence counter (`0..255`) |
+| 4 | 4 | `SAMPLE_RATE_HZ` | Actual TIM2 DMA sampling rate in Hz (`uint32`, up to `1,000,000`) |
+| 8 | 2 | `COUNT` | Number of byte samples `N` (`1..2048`, `uint16`) |
+| 10 | `N` | `SAMPLES` | Packed 8-bit port snapshots (`uint8[N]`; bit `0..7` = `CH0(PB8)..CH7(PB15)`) |
+| `10 + N` | 2 | `CRC16` | CRC-16/CCITT-FALSE over bytes `[2 .. 10 + N - 1]` |
+
+Default channel assignments on STM32F103C8T6:
+- `CH0 (PB8)`: I2C `SCL` (OLED / self-test)
+- `CH1 (PB9)`: I2C `SDA` (OLED / self-test)
+- `CH2 (PB10)`: Built-in `UART` self-test TX (`115200` bps 8N1)
+- `CH3..CH7 (PB11..PB15)`: General-purpose 3.3 V logic inputs
+
 ## 3. PC → MCU: Control Command Frame
 
 | Offset | Size (bytes) | Field | Description |
@@ -46,3 +66,4 @@ $$V = \frac{\text{raw}}{4095} \times 3.3\text{ V}$$
 | `0x02` | `SINGLE_CAPTURE` | none | Capture one block and transmit |
 | `0x03` | `START_CONTINUOUS` | none | Continuously capture and transmit blocks |
 | `0x04` | `STOP` | none | Stop active capture |
+| `0x05` | `SET_MODE` | `uint8` | `0x00` = Oscilloscope (ADC), `0x01` = Logic Analyzer (8-CH passive), `0x02` = Logic Analyzer + I2C/UART bus activity trigger |

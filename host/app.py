@@ -1,4 +1,4 @@
-"""STM32 Virtual Scope — PyQt6 + PyQtGraph Real-Time Host Application."""
+"""STM32 Virtual Scope — PyQt6 + PyQtGraph Real-Time Oscilloscope & 8-CH Logic Analyzer."""
 
 from __future__ import annotations
 
@@ -6,32 +6,65 @@ import queue
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
+from scope.decoders import (
+    decode_i2c,
+    decode_uart,
+    format_i2c_summary,
+    format_uart_summary,
+)
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
 from scope.protocol import (
+    MODE_LOGIC_DEMO,
+    MODE_LOGIC_PASSIVE,
+    MODE_OSC,
     AnalogFrame,
+    LogicFrame,
+    ScopeFrame,
+    cmd_set_mode,
     cmd_set_sample_rate,
     cmd_single_capture,
     cmd_start_continuous,
     cmd_stop,
 )
-from scope.sources import MockSource, SerialSource, list_serial_ports
+from scope.sources import MockLogicSource, MockSource, SerialSource, list_serial_ports
 
-
-SAMPLE_RATES = [10_000, 20_000, 50_000, 100_000, 200_000, 500_000]
+OSC_SAMPLE_RATES = [10_000, 20_000, 50_000, 100_000, 200_000, 500_000]
+LOGIC_SAMPLE_RATES = [100_000, 200_000, 500_000, 1_000_000]
 BAUD_RATES = [921600, 460800, 115200]
+
+LOGIC_CH_NAMES = [
+    "CH0 (PB8 / SCL)",
+    "CH1 (PB9 / SDA)",
+    "CH2 (PB10 / UART)",
+    "CH3 (PB11)",
+    "CH4 (PB12)",
+    "CH5 (PB13)",
+    "CH6 (PB14)",
+    "CH7 (PB15)",
+]
+LOGIC_CH_COLORS = [
+    "#38bdf8",
+    "#34d399",
+    "#fbbf24",
+    "#a78bfa",
+    "#fb7185",
+    "#2dd4bf",
+    "#f97316",
+    "#94a3b8",
+]
 
 
 class ScopeWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("STM32 Virtual Scope (v0.1-dev)")
-        self.resize(1160, 740)
+        self.setWindowTitle("STM32 Virtual Scope & Logic Analyzer (v0.2-dev)")
+        self.resize(1200, 780)
 
         self._running = True
         self._single_armed = False
@@ -41,12 +74,15 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self._fps_t0 = time.perf_counter()
         self._current_fps = 0.0
 
-        self._mock = MockSource(sample_rate_hz=100_000, frame_samples=1024, signal_freq_hz=1000.0)
+        self._mock_osc = MockSource(sample_rate_hz=100_000, frame_samples=1024, signal_freq_hz=1000.0)
+        self._mock_logic = MockLogicSource(sample_rate_hz=500_000, frame_samples=2048)
         self._serial: Optional[SerialSource] = None
-        self._serial_queue: queue.Queue[AnalogFrame] = queue.Queue(maxsize=32)
+        self._serial_queue: queue.Queue[ScopeFrame] = queue.Queue(maxsize=32)
+        self._logic_annotations: List[pg.TextItem] = []
 
         self._build_ui()
         self._refresh_ports()
+        self._populate_rates_for_mode()
 
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(33)  # ~30 FPS
@@ -62,8 +98,18 @@ class ScopeWindow(QtWidgets.QMainWindow):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        # --- Row 1: Source & Capture controls ---
+        # --- Row 1: Instrument Mode, Source, Rate, Capture ---
         row1 = QtWidgets.QHBoxLayout()
+
+        row1.addWidget(QtWidgets.QLabel("Mode:"))
+        self.mode_combo = QtWidgets.QComboBox()
+        self.mode_combo.addItem("Oscilloscope (CH1)", MODE_OSC)
+        self.mode_combo.addItem("Logic 8-CH (I2C/UART Demo)", MODE_LOGIC_DEMO)
+        self.mode_combo.addItem("Logic 8-CH (Passive)", MODE_LOGIC_PASSIVE)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        row1.addWidget(self.mode_combo)
+
+        row1.addSpacing(8)
         row1.addWidget(QtWidgets.QLabel("Source:"))
         self.source_combo = QtWidgets.QComboBox()
         self.source_combo.addItems(["Mock Generator", "Serial (UART)"])
@@ -71,7 +117,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
         row1.addWidget(self.source_combo)
 
         self.port_combo = QtWidgets.QComboBox()
-        self.port_combo.setMinimumWidth(90)
+        self.port_combo.setMinimumWidth(86)
         row1.addWidget(self.port_combo)
 
         self.baud_combo = QtWidgets.QComboBox()
@@ -87,16 +133,12 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.connect_btn.clicked.connect(self._toggle_serial_connection)
         row1.addWidget(self.connect_btn)
 
-        row1.addSpacing(12)
-        row1.addWidget(QtWidgets.QLabel("Sample Rate:"))
+        row1.addSpacing(8)
+        row1.addWidget(QtWidgets.QLabel("Rate:"))
         self.rate_combo = QtWidgets.QComboBox()
-        for r in SAMPLE_RATES:
-            self.rate_combo.addItem(f"{r // 1000} kSps", r)
-        self.rate_combo.setCurrentIndex(3)  # 100 kSps
         self.rate_combo.currentIndexChanged.connect(self._on_sample_rate_changed)
         row1.addWidget(self.rate_combo)
 
-        row1.addSpacing(12)
         self.run_btn = QtWidgets.QPushButton("Pause")
         self.run_btn.clicked.connect(self._toggle_run)
         row1.addWidget(self.run_btn)
@@ -112,52 +154,86 @@ class ScopeWindow(QtWidgets.QMainWindow):
         row1.addStretch(1)
         root.addLayout(row1)
 
-        # --- Row 2: Mock generator & Trigger controls ---
-        row2 = QtWidgets.QHBoxLayout()
+        # --- Row 2: Mode-specific controls (stacked) ---
+        self.ctrl_stack = QtWidgets.QStackedWidget()
+        self.ctrl_stack.setMaximumHeight(34)
 
+        # Controls page 0: Oscilloscope
+        osc_ctrl_w = QtWidgets.QWidget()
+        osc_ctrl = QtWidgets.QHBoxLayout(osc_ctrl_w)
+        osc_ctrl.setContentsMargins(0, 0, 0, 0)
         self.mock_wave_label = QtWidgets.QLabel("Mock Wave:")
-        row2.addWidget(self.mock_wave_label)
+        osc_ctrl.addWidget(self.mock_wave_label)
         self.wave_combo = QtWidgets.QComboBox()
         self.wave_combo.addItems(["sine", "triangle", "square"])
         self.wave_combo.currentTextChanged.connect(self._on_mock_changed)
-        row2.addWidget(self.wave_combo)
+        osc_ctrl.addWidget(self.wave_combo)
 
         self.mock_freq_label = QtWidgets.QLabel("Freq (Hz):")
-        row2.addWidget(self.mock_freq_label)
+        osc_ctrl.addWidget(self.mock_freq_label)
         self.freq_spin = QtWidgets.QSpinBox()
         self.freq_spin.setRange(50, 25_000)
         self.freq_spin.setSingleStep(100)
         self.freq_spin.setValue(1000)
         self.freq_spin.valueChanged.connect(self._on_mock_changed)
-        row2.addWidget(self.freq_spin)
+        osc_ctrl.addWidget(self.freq_spin)
 
-        row2.addSpacing(16)
+        osc_ctrl.addSpacing(14)
         self.trig_chk = QtWidgets.QCheckBox("Trigger")
         self.trig_chk.setChecked(True)
-        row2.addWidget(self.trig_chk)
+        osc_ctrl.addWidget(self.trig_chk)
 
         self.edge_combo = QtWidgets.QComboBox()
         self.edge_combo.addItems(["rising", "falling"])
-        row2.addWidget(self.edge_combo)
+        osc_ctrl.addWidget(self.edge_combo)
 
-        row2.addWidget(QtWidgets.QLabel("Level (V):"))
+        osc_ctrl.addWidget(QtWidgets.QLabel("Level (V):"))
         self.trig_spin = QtWidgets.QDoubleSpinBox()
         self.trig_spin.setRange(0.0, 3.3)
         self.trig_spin.setSingleStep(0.1)
         self.trig_spin.setValue(1.65)
         self.trig_spin.valueChanged.connect(self._on_trig_level_changed)
-        row2.addWidget(self.trig_spin)
+        osc_ctrl.addWidget(self.trig_spin)
 
-        row2.addSpacing(16)
+        osc_ctrl.addSpacing(14)
         self.fft_chk = QtWidgets.QCheckBox("Show FFT")
         self.fft_chk.setChecked(True)
         self.fft_chk.toggled.connect(self._on_fft_toggled)
-        row2.addWidget(self.fft_chk)
+        osc_ctrl.addWidget(self.fft_chk)
+        osc_ctrl.addStretch(1)
+        self.ctrl_stack.addWidget(osc_ctrl_w)
 
-        row2.addStretch(1)
-        root.addLayout(row2)
+        # Controls page 1: Logic Analyzer
+        logic_ctrl_w = QtWidgets.QWidget()
+        logic_ctrl = QtWidgets.QHBoxLayout(logic_ctrl_w)
+        logic_ctrl.setContentsMargins(0, 0, 0, 0)
+        self.decode_i2c_chk = QtWidgets.QCheckBox("Decode I2C (CH0=SCL, CH1=SDA)")
+        self.decode_i2c_chk.setChecked(True)
+        logic_ctrl.addWidget(self.decode_i2c_chk)
 
-        # --- Plots ---
+        logic_ctrl.addSpacing(14)
+        self.decode_uart_chk = QtWidgets.QCheckBox("Decode UART (CH2 @ 115200 8N1)")
+        self.decode_uart_chk.setChecked(True)
+        logic_ctrl.addWidget(self.decode_uart_chk)
+
+        logic_ctrl.addSpacing(14)
+        logic_ctrl.addWidget(
+            QtWidgets.QLabel("Tip: Mouse wheel zooms X-axis; drag to pan decoded bubbles.")
+        )
+        logic_ctrl.addStretch(1)
+        self.ctrl_stack.addWidget(logic_ctrl_w)
+
+        root.addWidget(self.ctrl_stack)
+
+        # --- Plot Stack: Page 0 = Oscilloscope, Page 1 = 8-CH Logic Analyzer ---
+        self.view_stack = QtWidgets.QStackedWidget()
+
+        # Page 0: Time domain + FFT
+        osc_page = QtWidgets.QWidget()
+        osc_lay = QtWidgets.QVBoxLayout(osc_page)
+        osc_lay.setContentsMargins(0, 0, 0, 0)
+        osc_lay.setSpacing(6)
+
         self.time_plot = pg.PlotWidget(title="Time Domain (CH1: 0–3.3 V)")
         self.time_plot.showGrid(x=True, y=True, alpha=0.25)
         self.time_plot.setLabel("left", "Voltage", units="V")
@@ -168,7 +244,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             pos=1.65, angle=0, pen=pg.mkPen("#f59e0b", width=1, style=QtCore.Qt.PenStyle.DashLine)
         )
         self.time_plot.addItem(self.trig_line)
-        root.addWidget(self.time_plot, stretch=3)
+        osc_lay.addWidget(self.time_plot, stretch=3)
 
         self.fft_plot = pg.PlotWidget(title="FFT Spectrum (Hann Window)")
         self.fft_plot.showGrid(x=True, y=True, alpha=0.25)
@@ -176,17 +252,50 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.fft_plot.setLabel("bottom", "Frequency", units="Hz")
         self.fft_plot.setYRange(-80, 10)
         self.fft_curve = self.fft_plot.plot(pen=pg.mkPen("#a78bfa", width=1.6))
-        root.addWidget(self.fft_plot, stretch=2)
+        osc_lay.addWidget(self.fft_plot, stretch=2)
+        self.view_stack.addWidget(osc_page)
 
-        # --- Measurements & Status Bar ---
+        # Page 1: 8-Channel Logic Analyzer
+        logic_page = QtWidgets.QWidget()
+        logic_lay = QtWidgets.QVBoxLayout(logic_page)
+        logic_lay.setContentsMargins(0, 0, 0, 0)
+        logic_lay.setSpacing(6)
+
+        self.logic_plot = pg.PlotWidget(title="8-Channel Logic Analyzer (GPIOB: PB8–PB15)")
+        self.logic_plot.showGrid(x=True, y=False, alpha=0.25)
+        self.logic_plot.setLabel("bottom", "Time", units="ms")
+        self.logic_plot.setYRange(-0.5, 11.8)
+        self.logic_plot.setMouseEnabled(x=True, y=False)
+        left_axis = self.logic_plot.getAxis("left")
+        ticks = [((7 - ch) * 1.45 + 0.4, LOGIC_CH_NAMES[ch]) for ch in range(8)]
+        left_axis.setTicks([ticks])
+        left_axis.setWidth(125)
+
+        self.logic_curves: List[pg.PlotDataItem] = []
+        for ch in range(8):
+            curve = self.logic_plot.plot(pen=pg.mkPen(LOGIC_CH_COLORS[ch], width=1.8))
+            self.logic_curves.append(curve)
+        logic_lay.addWidget(self.logic_plot, stretch=1)
+        self.view_stack.addWidget(logic_page)
+
+        root.addWidget(self.view_stack, stretch=1)
+
+        # --- Measurements / Decoder Readout Bar ---
         self.meas_label = QtWidgets.QLabel("Waiting for frames...")
+        self.meas_label.setWordWrap(True)
         self.meas_label.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 13px; padding: 4px 8px; "
+            "font-family: Consolas, monospace; font-size: 13px; padding: 6px 10px; "
             "background: #1b222c; color: #e2e8f0; border-radius: 4px;"
         )
         root.addWidget(self.meas_label)
 
         self._on_source_changed()
+
+    def _current_mode(self) -> int:
+        return int(self.mode_combo.currentData())
+
+    def _is_logic_mode(self) -> bool:
+        return self._current_mode() != MODE_OSC
 
     def _is_mock(self) -> bool:
         return self.source_combo.currentIndex() == 0
@@ -199,6 +308,39 @@ class ScopeWindow(QtWidgets.QMainWindow):
                 self._serial_queue.get_nowait()
             except queue.Empty:
                 break
+
+    def _populate_rates_for_mode(self) -> None:
+        self.rate_combo.blockSignals(True)
+        self.rate_combo.clear()
+        if self._is_logic_mode():
+            for r in LOGIC_SAMPLE_RATES:
+                label = "1 MSps" if r == 1_000_000 else f"{r // 1000} kSps"
+                self.rate_combo.addItem(label, r)
+            self.rate_combo.setCurrentIndex(2)  # 500 kSps
+        else:
+            for r in OSC_SAMPLE_RATES:
+                self.rate_combo.addItem(f"{r // 1000} kSps", r)
+            self.rate_combo.setCurrentIndex(3)  # 100 kSps
+        self.rate_combo.blockSignals(False)
+
+    def _on_mode_changed(self) -> None:
+        is_logic = self._is_logic_mode()
+        self.ctrl_stack.setCurrentIndex(1 if is_logic else 0)
+        self.view_stack.setCurrentIndex(1 if is_logic else 0)
+        self._populate_rates_for_mode()
+        self._reset_stream_stats()
+
+        rate = int(self.rate_combo.currentData())
+        if is_logic:
+            self._mock_logic.sample_rate_hz = rate
+        else:
+            self._mock_osc.sample_rate_hz = rate
+
+        if self._serial is not None:
+            self._serial.write(cmd_set_mode(self._current_mode()))
+            self._serial.write(cmd_set_sample_rate(rate))
+            if self._running:
+                self._serial.write(cmd_start_continuous())
 
     def _on_source_changed(self) -> None:
         mock = self._is_mock()
@@ -238,7 +380,8 @@ class ScopeWindow(QtWidgets.QMainWindow):
                 ),
             )
             self._serial.start()
-            self._serial.write(cmd_set_sample_rate(self.rate_combo.currentData()))
+            self._serial.write(cmd_set_mode(self._current_mode()))
+            self._serial.write(cmd_set_sample_rate(int(self.rate_combo.currentData())))
             self._serial.write(cmd_start_continuous())
             self.connect_btn.setText("Disconnect")
             self.statusBar().showMessage(f"Connected to {port} @ {baud} bps", 3000)
@@ -257,7 +400,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.connect_btn.setText("Connect")
         self.statusBar().showMessage("Disconnected", 2000)
 
-    def _enqueue_serial_frame(self, frame: AnalogFrame) -> None:
+    def _enqueue_serial_frame(self, frame: ScopeFrame) -> None:
         try:
             self._serial_queue.put_nowait(frame)
         except queue.Full:
@@ -272,14 +415,20 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(msg, 4000)
 
     def _on_sample_rate_changed(self) -> None:
-        rate = int(self.rate_combo.currentData())
-        self._mock.sample_rate_hz = rate
+        data = self.rate_combo.currentData()
+        if data is None:
+            return
+        rate = int(data)
+        if self._is_logic_mode():
+            self._mock_logic.sample_rate_hz = rate
+        else:
+            self._mock_osc.sample_rate_hz = rate
         if self._serial is not None:
             self._serial.write(cmd_set_sample_rate(rate))
 
     def _on_mock_changed(self) -> None:
-        self._mock.waveform = self.wave_combo.currentText()  # type: ignore[assignment]
-        self._mock.signal_freq_hz = float(self.freq_spin.value())
+        self._mock_osc.waveform = self.wave_combo.currentText()  # type: ignore[assignment]
+        self._mock_osc.signal_freq_hz = float(self.freq_spin.value())
 
     def _on_trig_level_changed(self, val: float) -> None:
         self.trig_line.setValue(val)
@@ -303,7 +452,8 @@ class ScopeWindow(QtWidgets.QMainWindow):
     def _save_screenshot(self) -> None:
         out_dir = Path(__file__).resolve().parent.parent / "docs" / "screenshots"
         out_dir.mkdir(parents=True, exist_ok=True)
-        fname = f"scope_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        prefix = "logic" if self._is_logic_mode() else "scope"
+        fname = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.png"
         out_path = out_dir / fname
         pixmap = self.grab()
         if pixmap.save(str(out_path)):
@@ -315,12 +465,16 @@ class ScopeWindow(QtWidgets.QMainWindow):
         if not self._running and not self._single_armed:
             return
 
-        frame: Optional[AnalogFrame] = None
+        frame: Optional[ScopeFrame] = None
         if self._is_mock():
-            frame = self._mock.next_frame()
+            frame = self._mock_logic.next_frame() if self._is_logic_mode() else self._mock_osc.next_frame()
         else:
             while not self._serial_queue.empty():
-                frame = self._serial_queue.get_nowait()
+                cand = self._serial_queue.get_nowait()
+                if self._is_logic_mode() and isinstance(cand, LogicFrame):
+                    frame = cand
+                elif not self._is_logic_mode() and isinstance(cand, AnalogFrame):
+                    frame = cand
 
         if frame is None:
             return
@@ -328,18 +482,32 @@ class ScopeWindow(QtWidgets.QMainWindow):
         if self._single_armed:
             self._single_armed = False
 
-        self._render_frame(frame)
+        if isinstance(frame, AnalogFrame):
+            self._render_analog_frame(frame)
+        else:
+            self._render_logic_frame(frame)
 
-    def _render_frame(self, frame: AnalogFrame) -> None:
+    def _update_fps_and_drops(self, seq: int) -> int:
         if self._serial is not None:
             dropped = self._serial.dropped_frames
         else:
             if self._last_seq is not None:
                 expected = (self._last_seq + 1) & 0xFF
-                if frame.seq != expected:
-                    self._dropped_frames += (frame.seq - expected) & 0xFF
-            self._last_seq = frame.seq
+                if seq != expected:
+                    self._dropped_frames += (seq - expected) & 0xFF
+            self._last_seq = seq
             dropped = self._dropped_frames
+
+        self._fps_count += 1
+        now = time.perf_counter()
+        if now - self._fps_t0 >= 0.5:
+            self._current_fps = self._fps_count / (now - self._fps_t0)
+            self._fps_count = 0
+            self._fps_t0 = now
+        return dropped
+
+    def _render_analog_frame(self, frame: AnalogFrame) -> None:
+        dropped = self._update_fps_and_drops(frame.seq)
 
         volts = raw_to_volts(frame.samples_raw)
         display_len = min(512, volts.size)
@@ -359,14 +527,6 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self.fft_curve.setData(freqs, mag_db)
 
         meas = compute_measurements(volts, frame.sample_rate_hz)
-
-        self._fps_count += 1
-        now = time.perf_counter()
-        if now - self._fps_t0 >= 0.5:
-            self._current_fps = self._fps_count / (now - self._fps_t0)
-            self._fps_count = 0
-            self._fps_t0 = now
-
         freq_str = f"{meas.freq_hz:8.1f} Hz" if meas.freq_hz is not None else "     -- Hz"
         trig_str = "LOCKED" if triggered else ("FREE" if not self.trig_chk.isChecked() else "AUTO")
         self.meas_label.setText(
@@ -375,6 +535,60 @@ class ScopeWindow(QtWidgets.QMainWindow):
             f"Vavg: {meas.v_avg:.3f} V  |  Trig: {trig_str}  |  "
             f"FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
         )
+
+    def _clear_logic_annotations(self) -> None:
+        for item in self._logic_annotations:
+            self.logic_plot.removeItem(item)
+        self._logic_annotations.clear()
+
+    def _render_logic_frame(self, frame: LogicFrame) -> None:
+        dropped = self._update_fps_and_drops(frame.seq)
+        bits = frame.samples_bits
+        n = bits.size
+        t_ms = np.arange(n, dtype=np.float64) * (1000.0 / float(frame.sample_rate_hz))
+
+        # Step-plot each of the 8 channels stacked vertically
+        for ch in range(8):
+            ch_vals = ((bits >> ch) & 1).astype(np.float64)
+            y_base = (7 - ch) * 1.45
+            # Double points for crisp square digital edges
+            tx = np.repeat(t_ms, 2)[1:]
+            ty = np.repeat(y_base + ch_vals * 0.85, 2)[:-1]
+            self.logic_curves[ch].setData(tx, ty)
+
+        # Decode protocols & overlay crisp labels
+        self._clear_logic_annotations()
+        summaries: List[str] = []
+
+        if self.decode_i2c_chk.isChecked():
+            scl = (bits >> 0) & 1
+            sda = (bits >> 1) & 1
+            i2c_events = decode_i2c(scl, sda)
+            summaries.append(format_i2c_summary(i2c_events))
+            y_i2c = 7 * 1.45 + 1.08
+            for ev in i2c_events[:24]:
+                mid_t = 0.5 * (t_ms[ev.start_idx] + t_ms[ev.end_idx])
+                color = "#34d399" if ev.ack is True else ("#f87171" if ev.ack is False else "#38bdf8")
+                txt = pg.TextItem(ev.label, color=color, anchor=(0.5, 0.5))
+                txt.setPos(mid_t, y_i2c)
+                self.logic_plot.addItem(txt)
+                self._logic_annotations.append(txt)
+
+        if self.decode_uart_chk.isChecked():
+            uart_ch = (bits >> 2) & 1
+            uart_bytes = decode_uart(uart_ch, frame.sample_rate_hz, baudrate=115200)
+            summaries.append(format_uart_summary(uart_bytes))
+            y_uart = 5 * 1.45 + 1.05
+            for b in uart_bytes[:24]:
+                mid_t = 0.5 * (t_ms[b.start_idx] + t_ms[b.end_idx])
+                short_lbl = chr(b.value) if 32 <= b.value <= 126 else f"{b.value:02X}"
+                txt = pg.TextItem(short_lbl, color="#fbbf24" if b.framing_ok else "#f87171", anchor=(0.5, 0.5))
+                txt.setPos(mid_t, y_uart)
+                self.logic_plot.addItem(txt)
+                self._logic_annotations.append(txt)
+
+        meta = f"Rate: {frame.sample_rate_hz // 1000} kSps  |  Samples: {n}  |  FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
+        self.meas_label.setText("   |   ".join(summaries + [meta]))
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._disconnect_serial()
@@ -385,6 +599,8 @@ def main() -> int:
     app = QtWidgets.QApplication(sys.argv)
     win = ScopeWindow()
     win.show()
+    win.raise_()
+    win.activateWindow()
     return app.exec()
 
 

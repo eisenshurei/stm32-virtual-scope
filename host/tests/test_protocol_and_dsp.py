@@ -7,9 +7,10 @@ import unittest
 
 import numpy as np
 
+from scope.decoders import decode_i2c, decode_uart
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
-from scope.protocol import FrameParser, crc16_ccitt, encode_analog_frame
-from scope.sources import MockSource, _port_priority
+from scope.protocol import FrameParser, LogicFrame, crc16_ccitt, encode_analog_frame, encode_logic_frame
+from scope.sources import MockLogicSource, MockSource, _port_priority
 
 
 class ProtocolAndDspTests(unittest.TestCase):
@@ -74,6 +75,34 @@ class ProtocolAndDspTests(unittest.TestCase):
         ]
         ordered = [p.device for p in sorted(ports, key=_port_priority)]
         self.assertEqual(ordered[0], "COM5")
+
+    def test_logic_frame_and_i2c_uart_decoders(self) -> None:
+        src = MockLogicSource(sample_rate_hz=500_000, frame_samples=2048)
+        frame = src.next_frame()
+        self.assertIsInstance(frame, LogicFrame)
+        self.assertEqual(frame.samples_bits.size, 2048)
+
+        # Verify I2C decoding of OLED probe (0x3C W -> 0x00 -> 0x81 -> 0xCF, all ACK)
+        scl = (frame.samples_bits >> 0) & 1
+        sda = (frame.samples_bits >> 1) & 1
+        events = decode_i2c(scl, sda)
+        labels = [e.label for e in events]
+        self.assertEqual(labels, ["S", "0x3C W ACK", "0x00 ACK", "0x81 ACK", "0xCF ACK", "P"])
+
+        # Verify UART decoding of "STM32" @ 115200 bps on CH2
+        uart_bits = (frame.samples_bits >> 2) & 1
+        decoded = decode_uart(uart_bits, frame.sample_rate_hz, baudrate=115200)
+        text = "".join(chr(b.value) for b in decoded)
+        self.assertEqual(text, "STM32")
+        self.assertTrue(all(b.framing_ok for b in decoded))
+
+        # Verify streaming parser decodes LogicFrame round-trip
+        wire = encode_logic_frame(seq=42, sample_rate_hz=500_000, samples_bits=frame.samples_bits)
+        parser = FrameParser()
+        got = parser.feed(wire[:100]) + parser.feed(wire[100:])
+        self.assertEqual(len(got), 1)
+        self.assertIsInstance(got[0], LogicFrame)
+        self.assertEqual(got[0].seq, 42)
 
 
 if __name__ == "__main__":

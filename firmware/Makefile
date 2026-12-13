@@ -34,6 +34,8 @@ C_SOURCES := \
 	src/syscalls.c \
 	src/scope_protocol.c \
 	src/scope_capture.c \
+	src/scope_logic.c \
+	src/oled_i2c.c \
 	lib/CMSIS/CoreSupport/core_cm3.c \
 	lib/CMSIS/DeviceSupport/system_stm32f10x.c \
 	lib/STM32F10x_StdPeriph_Driver/src/misc.c \
