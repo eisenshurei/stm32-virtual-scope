@@ -12,8 +12,12 @@ void SVC_Handler(void);
 void DebugMon_Handler(void);
 void PendSV_Handler(void);
 void SysTick_Handler(void);
+void USART1_IRQHandler(void);
 
 uint32_t millis(void);
 void delay_ms(uint32_t ms);
+
+/* Pop one byte from USART1 RX ring buffer. Returns 1 if available, 0 if empty. */
+int usart1_rx_pop(uint8_t *out);
 
 #endif /* __STM32F10x_IT_H */

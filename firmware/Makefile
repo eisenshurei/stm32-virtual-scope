@@ -32,11 +32,16 @@ C_SOURCES := \
 	src/main.c \
 	src/stm32f10x_it.c \
 	src/syscalls.c \
+	src/scope_protocol.c \
+	src/scope_capture.c \
 	lib/CMSIS/CoreSupport/core_cm3.c \
 	lib/CMSIS/DeviceSupport/system_stm32f10x.c \
 	lib/STM32F10x_StdPeriph_Driver/src/misc.c \
-	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_rcc.c \
+	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_adc.c \
+	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_dma.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_gpio.c \
+	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_rcc.c \
+	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_tim.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_usart.c
 
 ASM_SOURCES := \
