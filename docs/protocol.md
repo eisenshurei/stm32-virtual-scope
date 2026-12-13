@@ -1,6 +1,6 @@
 # Binary Frame Protocol (v0.1)
 
-Used between the STM32F103C8T6 firmware and the Python host over UART (115200 bps initially; upgradable to 921600 / 2M bps or USB CDC without changing the framing).
+Used between the STM32F103C8T6 firmware and the Python host over UART (`921600 bps` default; `115200 bps` also supported for bring-up; upgradable to USB CDC without changing the framing).
 
 All multi-byte integers are **little-endian**.
 

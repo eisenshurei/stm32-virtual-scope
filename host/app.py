@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import sys
 import time
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -23,6 +24,7 @@ from scope.sources import MockSource, SerialSource, list_serial_ports
 
 
 SAMPLE_RATES = [10_000, 20_000, 50_000, 100_000, 200_000, 500_000]
+BAUD_RATES = [921600, 460800, 115200]
 
 
 class ScopeWindow(QtWidgets.QMainWindow):
@@ -69,8 +71,13 @@ class ScopeWindow(QtWidgets.QMainWindow):
         row1.addWidget(self.source_combo)
 
         self.port_combo = QtWidgets.QComboBox()
-        self.port_combo.setMinimumWidth(100)
+        self.port_combo.setMinimumWidth(90)
         row1.addWidget(self.port_combo)
+
+        self.baud_combo = QtWidgets.QComboBox()
+        for b in BAUD_RATES:
+            self.baud_combo.addItem(f"{b}", b)
+        row1.addWidget(self.baud_combo)
 
         self.refresh_btn = QtWidgets.QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self._refresh_ports)
@@ -97,6 +104,10 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.single_btn = QtWidgets.QPushButton("Single")
         self.single_btn.clicked.connect(self._trigger_single)
         row1.addWidget(self.single_btn)
+
+        self.shot_btn = QtWidgets.QPushButton("Save PNG")
+        self.shot_btn.clicked.connect(self._save_screenshot)
+        row1.addWidget(self.shot_btn)
 
         row1.addStretch(1)
         root.addLayout(row1)
@@ -182,7 +193,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
 
     def _on_source_changed(self) -> None:
         mock = self._is_mock()
-        for w in (self.port_combo, self.refresh_btn, self.connect_btn):
+        for w in (self.port_combo, self.baud_combo, self.refresh_btn, self.connect_btn):
             w.setEnabled(not mock)
         for w in (self.mock_wave_label, self.wave_combo, self.mock_freq_label, self.freq_spin):
             w.setEnabled(mock)
@@ -206,9 +217,10 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("No serial port selected.", 3000)
             return
         try:
+            baud = int(self.baud_combo.currentData())
             self._serial = SerialSource(
                 port=port,
-                baudrate=115200,
+                baudrate=baud,
                 on_frame=self._enqueue_serial_frame,
                 on_error=lambda msg: QtCore.QMetaObject.invokeMethod(
                     self, "_show_status", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"Serial error: {msg}")
@@ -218,7 +230,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self._serial.write(cmd_set_sample_rate(self.rate_combo.currentData()))
             self._serial.write(cmd_start_continuous())
             self.connect_btn.setText("Disconnect")
-            self.statusBar().showMessage(f"Connected to {port}", 3000)
+            self.statusBar().showMessage(f"Connected to {port} @ {baud} bps", 3000)
         except Exception as exc:
             self._serial = None
             self.statusBar().showMessage(f"Failed to open {port}: {exc}", 5000)
@@ -276,6 +288,17 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.run_btn.setText("Run")
         if self._serial is not None:
             self._serial.write(cmd_single_capture())
+
+    def _save_screenshot(self) -> None:
+        out_dir = Path(__file__).resolve().parent.parent / "docs" / "screenshots"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"scope_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        out_path = out_dir / fname
+        pixmap = self.grab()
+        if pixmap.save(str(out_path)):
+            self.statusBar().showMessage(f"Saved screenshot: {out_path}", 5000)
+        else:
+            self.statusBar().showMessage("Failed to save screenshot.", 4000)
 
     def _on_tick(self) -> None:
         if not self._running and not self._single_armed:

@@ -7,7 +7,7 @@
  * Stage 1/W2 Oscilloscope Firmware for STM32F103C8T6:
  * - PA6 (TIM3_CH1): 1 kHz 50% duty square wave self-test output (0..3.3 V)
  * - PA0 (ADC1_IN0): 12-bit analog capture triggered by TIM2_CC2 -> DMA1_Channel1
- * - PA9/PA10 (USART1 @ 115200): binary frame TX (docs/protocol.md) + command RX
+ * - PA9/PA10 (USART1 @ 921600): binary frame TX (docs/protocol.md) + command RX
  * - PC13: status LED (toggles after each transmitted waveform frame)
  */
 
@@ -120,7 +120,7 @@ int main(void)
     SysTick_Config(SystemCoreClock / 1000u);
 
     led_init();
-    usart1_init(115200u);
+    usart1_init(921600u);
     scope_test_pwm_init(1000u);       /* PA6 = 1 kHz 50% square wave */
     scope_capture_init(100000u);      /* PA0 = ADC1 @ 100 kSps */
 
