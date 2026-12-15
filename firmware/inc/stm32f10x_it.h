@@ -2,20 +2,23 @@
 #define __STM32F10x_IT_H
 
 #include <stdint.h>
+#include "FreeRTOS.h"
+#include "semphr.h"
+#include "task.h"
 
 void NMI_Handler(void);
 void HardFault_Handler(void);
 void MemManage_Handler(void);
 void BusFault_Handler(void);
 void UsageFault_Handler(void);
-void SVC_Handler(void);
 void DebugMon_Handler(void);
-void PendSV_Handler(void);
-void SysTick_Handler(void);
 void USART1_IRQHandler(void);
+void DMA1_Channel1_IRQHandler(void);
+void DMA1_Channel2_IRQHandler(void);
 
-uint32_t millis(void);
-void delay_ms(uint32_t ms);
+/* Bind RTOS synchronization objects used by ISRs */
+void it_register_cmd_task(TaskHandle_t task_handle);
+void it_register_dma_sem(SemaphoreHandle_t sem_handle);
 
 /* Pop one byte from USART1 RX ring buffer. Returns 1 if available, 0 if empty. */
 int usart1_rx_pop(uint8_t *out);

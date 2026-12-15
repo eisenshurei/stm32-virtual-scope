@@ -244,10 +244,10 @@ int oled_init(void)
     s_oled_present = (uint8_t)(ack ? 1 : 0);
     if (s_oled_present) {
         oled_clear();
-        oled_draw_line(0u, "STM32 SCOPE V0.2");
-        oled_draw_line(1u, "921600 BPS READY");
-        oled_draw_line(2u, "I2C: PB8/PB9 ACK");
-        oled_draw_line(3u, "UART: PB10 TEST");
+        oled_draw_line(0u, "STM32 RTOS V1.0");
+        oled_draw_line(1u, "MODE: OSC 100K");
+        oled_draw_line(2u, "HEAP: INIT...");
+        oled_draw_line(3u, "921600 I2C/UART");
     }
     return (int)s_oled_present;
 }

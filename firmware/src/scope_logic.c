@@ -112,6 +112,14 @@ void scope_logic_init(uint32_t sample_rate_hz)
 
     configure_demo_pins();
     s_logic_rate_hz = sample_rate_hz;
+
+    /* Enable DMA1_Channel2 IRQ at priority 6 (>= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY) */
+    NVIC_InitTypeDef nvic;
+    nvic.NVIC_IRQChannel = DMA1_Channel2_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 6;
+    nvic.NVIC_IRQChannelSubPriority = 0;
+    nvic.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&nvic);
 }
 
 static void delay_short_us(uint32_t us)
@@ -121,7 +129,7 @@ static void delay_short_us(uint32_t us)
     }
 }
 
-void scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus)
+int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, SemaphoreHandle_t done_sem)
 {
     if (emit_demo_bus) {
         configure_demo_pins();
@@ -133,7 +141,10 @@ void scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus)
     scope_logic_set_rate(s_logic_rate_hz);
     DMA_Cmd(DMA1_Channel1, DISABLE);
     DMA_Cmd(DMA1_Channel2, DISABLE);
+    DMA_ITConfig(DMA1_Channel2, DMA_IT_TC, DISABLE);
     DMA_ClearFlag(DMA1_FLAG_GL2);
+
+    (void)xSemaphoreTake(done_sem, 0);
 
     /* DMA1_Channel2 is triggered by TIM2_UP; read high byte of GPIOB->IDR (PB8..PB15) */
     DMA_InitTypeDef dma;
@@ -152,6 +163,8 @@ void scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus)
     DMA_Init(DMA1_Channel2, &dma);
 
     TIM_ClearFlag(TIM2, TIM_FLAG_Update);
+    DMA_ClearITPendingBit(DMA1_IT_TC2);
+    DMA_ITConfig(DMA1_Channel2, DMA_IT_TC, ENABLE);
     TIM_DMACmd(TIM2, TIM_DMA_Update, ENABLE);
     DMA_Cmd(DMA1_Channel2, ENABLE);
     TIM_SetCounter(TIM2, 0);
@@ -173,10 +186,12 @@ void scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus)
         oled_emit_probe_transaction();
     }
 
-    while (DMA_GetFlagStatus(DMA1_FLAG_TC2) == RESET) {}
+    BaseType_t ok = xSemaphoreTake(done_sem, pdMS_TO_TICKS(500));
 
     TIM_Cmd(TIM2, DISABLE);
     TIM_DMACmd(TIM2, TIM_DMA_Update, DISABLE);
+    DMA_ITConfig(DMA1_Channel2, DMA_IT_TC, DISABLE);
     DMA_Cmd(DMA1_Channel2, DISABLE);
     DMA_ClearFlag(DMA1_FLAG_TC2);
+    return (ok == pdTRUE) ? 1 : 0;
 }

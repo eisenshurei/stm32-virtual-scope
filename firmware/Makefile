@@ -25,7 +25,9 @@ INCLUDES := \
 	-Iinc \
 	-Ilib/CMSIS/CoreSupport \
 	-Ilib/CMSIS/DeviceSupport \
-	-Ilib/STM32F10x_StdPeriph_Driver/inc
+	-Ilib/STM32F10x_StdPeriph_Driver/inc \
+	-Ilib/FreeRTOS/include \
+	-Ilib/FreeRTOS/portable/GCC/ARM_CM3
 
 # Source files (add more SPL drivers here as needed)
 C_SOURCES := \
@@ -36,6 +38,11 @@ C_SOURCES := \
 	src/scope_capture.c \
 	src/scope_logic.c \
 	src/oled_i2c.c \
+	lib/FreeRTOS/tasks.c \
+	lib/FreeRTOS/queue.c \
+	lib/FreeRTOS/list.c \
+	lib/FreeRTOS/portable/GCC/ARM_CM3/port.c \
+	lib/FreeRTOS/portable/MemMang/heap_4.c \
 	lib/CMSIS/CoreSupport/core_cm3.c \
 	lib/CMSIS/DeviceSupport/system_stm32f10x.c \
 	lib/STM32F10x_StdPeriph_Driver/src/misc.c \

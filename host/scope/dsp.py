@@ -110,7 +110,8 @@ def compute_measurements(volts: np.ndarray, sample_rate_hz: int) -> Measurements
                 armed = False
 
         if len(crossings) >= 2:
-            avg_period_samples = (crossings[-1] - crossings[0]) / (len(crossings) - 1)
+            periods = np.diff(crossings)
+            avg_period_samples = float(np.median(periods)) if periods.size >= 2 else float(periods[0])
             if avg_period_samples > 0:
                 freq_hz = float(sample_rate_hz) / avg_period_samples
 

@@ -2,6 +2,8 @@
 #define __SCOPE_CAPTURE_H
 
 #include <stdint.h>
+#include "FreeRTOS.h"
+#include "semphr.h"
 
 #define SCOPE_CAPTURE_SAMPLES   1024u
 #define SCOPE_MIN_SAMPLE_RATE   1000u
@@ -19,7 +21,9 @@ uint32_t scope_capture_set_rate(uint32_t sample_rate_hz);
 /* Query current actual sample rate in Hz. */
 uint32_t scope_capture_get_rate(void);
 
-/* Perform a blocking block capture of SCOPE_CAPTURE_SAMPLES into buf (0..4095). */
-void scope_capture_block(uint16_t *buf, uint16_t count);
+/* Capture `count` samples using DMA1_Ch1 TC interrupt + binary semaphore (non-busy-wait).
+ * Returns 1 on success, 0 on timeout.
+ */
+int scope_capture_block(uint16_t *buf, uint16_t count, SemaphoreHandle_t done_sem);
 
 #endif /* __SCOPE_CAPTURE_H */

@@ -2,6 +2,8 @@
 #define __SCOPE_LOGIC_H
 
 #include <stdint.h>
+#include "FreeRTOS.h"
+#include "semphr.h"
 
 #define SCOPE_LOGIC_SAMPLES     2048u
 #define SCOPE_LOGIC_MIN_RATE    10000u
@@ -15,10 +17,9 @@ uint32_t scope_logic_set_rate(uint32_t sample_rate_hz);
 
 uint32_t scope_logic_get_rate(void);
 
-/* Capture `count` byte snapshots of GPIOB high byte (PB8..PB15) into `buf`.
- * If `emit_demo_bus` is non-zero, emits a real I2C OLED command transaction on PB8/PB9
- * and a hardware USART3 115200 bps "STM32" burst on PB10 while DMA is recording.
+/* Capture `count` byte snapshots of GPIOB high byte (PB8..PB15) into `buf`
+ * using DMA1_Ch2 TC interrupt + binary semaphore. Returns 1 on success, 0 on timeout.
  */
-void scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus);
+int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, SemaphoreHandle_t done_sem);
 
 #endif /* __SCOPE_LOGIC_H */

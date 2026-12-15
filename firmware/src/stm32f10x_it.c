@@ -1,29 +1,36 @@
 #include "stm32f10x_it.h"
 #include "stm32f10x.h"
 
-#define RX_RING_MASK 63u /* 64-byte ring buffer */
+#define RX_RING_MASK 63u /* 64-byte lock-free SPSC ring buffer */
 
-static volatile uint32_t s_tick_ms = 0;
 static volatile uint8_t s_rx_ring[RX_RING_MASK + 1u];
 static volatile uint8_t s_rx_head = 0;
 static volatile uint8_t s_rx_tail = 0;
+
+static TaskHandle_t s_cmd_task = NULL;
+static SemaphoreHandle_t s_dma_sem = NULL;
+
+void it_register_cmd_task(TaskHandle_t task_handle)
+{
+    s_cmd_task = task_handle;
+}
+
+void it_register_dma_sem(SemaphoreHandle_t sem_handle)
+{
+    s_dma_sem = sem_handle;
+}
 
 void NMI_Handler(void) {}
 void HardFault_Handler(void) { while (1) {} }
 void MemManage_Handler(void) { while (1) {} }
 void BusFault_Handler(void) { while (1) {} }
 void UsageFault_Handler(void) { while (1) {} }
-void SVC_Handler(void) {}
 void DebugMon_Handler(void) {}
-void PendSV_Handler(void) {}
-
-void SysTick_Handler(void)
-{
-    s_tick_ms++;
-}
 
 void USART1_IRQHandler(void)
 {
+    BaseType_t woken = pdFALSE;
+
     if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET) {
         uint8_t b = (uint8_t)(USART_ReceiveData(USART1) & 0xFFu);
         uint8_t next = (uint8_t)((s_rx_head + 1u) & RX_RING_MASK);
@@ -31,11 +38,41 @@ void USART1_IRQHandler(void)
             s_rx_ring[s_rx_head] = b;
             s_rx_head = next;
         }
+        if (s_cmd_task != NULL) {
+            vTaskNotifyGiveFromISR(s_cmd_task, &woken);
+        }
     }
-    /* Clear overrun error if it ever occurs */
     if (USART_GetFlagStatus(USART1, USART_FLAG_ORE) != RESET) {
         (void)USART_ReceiveData(USART1);
     }
+
+    portYIELD_FROM_ISR(woken);
+}
+
+void DMA1_Channel1_IRQHandler(void)
+{
+    BaseType_t woken = pdFALSE;
+    if (DMA_GetITStatus(DMA1_IT_TC1) != RESET) {
+        DMA_ClearITPendingBit(DMA1_IT_TC1);
+        DMA_ITConfig(DMA1_Channel1, DMA_IT_TC, DISABLE);
+        if (s_dma_sem != NULL) {
+            xSemaphoreGiveFromISR(s_dma_sem, &woken);
+        }
+    }
+    portYIELD_FROM_ISR(woken);
+}
+
+void DMA1_Channel2_IRQHandler(void)
+{
+    BaseType_t woken = pdFALSE;
+    if (DMA_GetITStatus(DMA1_IT_TC2) != RESET) {
+        DMA_ClearITPendingBit(DMA1_IT_TC2);
+        DMA_ITConfig(DMA1_Channel2, DMA_IT_TC, DISABLE);
+        if (s_dma_sem != NULL) {
+            xSemaphoreGiveFromISR(s_dma_sem, &woken);
+        }
+    }
+    portYIELD_FROM_ISR(woken);
 }
 
 int usart1_rx_pop(uint8_t *out)
@@ -46,15 +83,4 @@ int usart1_rx_pop(uint8_t *out)
     *out = s_rx_ring[s_rx_tail];
     s_rx_tail = (uint8_t)((s_rx_tail + 1u) & RX_RING_MASK);
     return 1;
-}
-
-uint32_t millis(void)
-{
-    return s_tick_ms;
-}
-
-void delay_ms(uint32_t ms)
-{
-    uint32_t start = s_tick_ms;
-    while ((uint32_t)(s_tick_ms - start) < ms) {}
 }
