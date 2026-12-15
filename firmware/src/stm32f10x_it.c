@@ -1,6 +1,7 @@
 #include "stm32f10x_it.h"
 #include "scope_capture.h"
 #include "scope_logic.h"
+#include "usb_cdc.h"
 #include "stm32f10x.h"
 
 #define RX_RING_MASK 63u /* 64-byte lock-free SPSC ring buffer */
@@ -109,6 +110,11 @@ void TIM4_IRQHandler(void)
 void EXTI9_5_IRQHandler(void)
 {
     scope_logic_exti8_isr();
+}
+
+void USB_LP_CAN1_RX0_IRQHandler(void)
+{
+    usb_cdc_lp_isr();
 }
 
 int usart1_rx_pop(uint8_t *out)

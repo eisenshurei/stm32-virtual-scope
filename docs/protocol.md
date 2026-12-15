@@ -1,6 +1,6 @@
-# Binary Frame Protocol (v1.2)
+# Binary Frame Protocol (v2.0)
 
-Used between the STM32F103C8T6 firmware and the Python host over UART (`921600 bps` default; `115200 bps` also supported for bring-up; upgradable to USB CDC without changing the framing). Backward-compatible with v0.1/v0.2.
+Used between the STM32F103C8T6 firmware and the Python host over either **zero-copy DMA `USART1`** (`921600 bps` default over CH340; `1500000` / `2000000` / `460800` / `115200 bps` selectable in host UI) or **auto-routed Full-Speed USB 2.0 CDC-ACM** (`VID 0x1209 / PID 0x0001`). Backward-compatible with v0.1 / v0.2 / v1.0.
 
 All multi-byte integers are **little-endian**.
 
@@ -24,11 +24,11 @@ All multi-byte integers are **little-endian**.
 | 10 | `2 * N` | `SAMPLES` | Raw 12-bit ADC values (`0..4095`, `uint16[N]`) |
 | `10 + 2 * N` | 2 | `CRC16` | CRC-16/CCITT-FALSE over bytes `[2 .. 10 + 2*N - 1]` |
 
-Voltage conversion on host:
+Voltage conversion on host (using live `VDDA_MV` from `InfoFrame`, falling back to `3.30 V`):
 
-$$V = \frac{\text{raw}}{4095} \times 3.3\text{ V}$$
+$$V = \frac{\text{raw}}{4095} \times \frac{\text{VDDA\_MV}}{1000}\text{ V}$$
 
-## 2.5. MCU → PC: 8-Channel Logic Analyzer Frame (v0.2)
+## 2.5. MCU → PC: 8-Channel Logic Analyzer Frame
 
 Uses the exact same header layout as the Analog Waveform Frame, distinguished by `TYPE = 0x02`:
 
@@ -43,18 +43,22 @@ Uses the exact same header layout as the Analog Waveform Frame, distinguished by
 | `10 + N` | 2 | `CRC16` | CRC-16/CCITT-FALSE over bytes `[2 .. 10 + N - 1]` |
 
 Default channel assignments on STM32F103C8T6:
-- `CH0 (PB8)`: I2C `SCL` (OLED / self-test)
-- `CH1 (PB9)`: I2C `SDA` (OLED / self-test)
-- `CH2 (PB10)`: Built-in `UART` self-test TX (`115200` bps 8N1)
-- `CH3..CH7 (PB11..PB15)`: General-purpose 3.3 V logic inputs
+- `CH0 (PB8)`: I2C `SCL` (0.96" SSD1306 OLED)
+- `CH1 (PB9)`: I2C `SDA` (0.96" SSD1306 OLED)
+- `CH2 (PB10)`: Hardware `USART3` TX (`115200 bps` 8N1 `"STM32"` in Demo mode)
+- `CH3 (PB11)`: General-purpose 3.3 V logic input
+- `CH4 (PB12)`: Hardware `SPI2` `CS` (W25Q64 Flash)
+- `CH5 (PB13)`: Hardware `SPI2` `SCK`
+- `CH6 (PB14)`: Hardware `SPI2` `MISO` (`D0`)
+- `CH7 (PB15)`: Hardware `SPI2` `MOSI` (`D1`)
 
-## 2.6. MCU → PC: Device Info / Calibration Frame (v1.2)
+## 2.6. MCU → PC: Device Info / Calibration Frame
 
 Sent in response to `CMD_GET_INFO (0x06)` using the same framing (`TYPE = 0x80`, `COUNT = 12` bytes payload):
 
 | Payload Offset | Size | Field | Description |
 |---|---|---|---|
-| 0..2 | 3 | `VER_MAJOR/MINOR/PATCH` | Firmware semantic version (`uint8[3]`) |
+| 0..2 | 3 | `VER_MAJOR/MINOR/PATCH` | Firmware semantic version (`uint8[3]`, e.g. `2.0.0`) |
 | 3 | 1 | `CAPS` | Bitmask: `bit0=HW_TRIG`, `bit1=PRE_TRIG`, `bit2=VREFINT`, `bit3=TX_DMA`, `bit4=OLED` |
 | 4 | 2 | `VDDA_MV` | Measured analog supply rail in mV via internal `VREFINT (1.20 V)` (`uint16`) |
 | 6 | 2 | `FREE_HEAP` | Current FreeRTOS free heap bytes (`uint16`) |
@@ -80,6 +84,6 @@ Sent in response to `CMD_GET_INFO (0x06)` using the same framing (`TYPE = 0x80`,
 | `0x02` | `SINGLE_CAPTURE` | none | Capture one block and transmit |
 | `0x03` | `START_CONTINUOUS` | none | Continuously capture and transmit blocks |
 | `0x04` | `STOP` | none | Stop active capture |
-| `0x05` | `SET_MODE` | `uint8` | `0x00` = Oscilloscope (ADC), `0x01` = Logic Analyzer (8-CH passive), `0x02` = Logic Analyzer + I2C/UART bus activity trigger |
+| `0x05` | `SET_MODE` | `uint8` | `0x00` = Oscilloscope (ADC), `0x01` = Logic Analyzer (8-CH passive), `0x02` = Logic Analyzer + 3-Bus (`I2C + UART + SPI W25Q64`) demo burst |
 | `0x06` | `GET_INFO` | none | Reply with `TYPE=0x80` device info + `VREFINT`-calibrated `VDDA_MV` |
 | `0x07` | `SET_TRIGGER` | `u8 mode, u8 edge, u16 level` (4 B) | Configure on-chip hardware trigger (`mode`: `0=OFF`, `1=AUTO`, `2=NORMAL`; `edge`: `0=RISING`, `1=FALLING`) |

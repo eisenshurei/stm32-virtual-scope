@@ -28,12 +28,14 @@ def _port_priority(port_info) -> tuple[int, str]:
     desc = f"{getattr(port_info, 'description', '')} {getattr(port_info, 'hwid', '')}".upper()
     device = getattr(port_info, "device", "")
     if "BLUETOOTH" in desc or "蓝牙" in desc or "BTHENUM" in desc:
-        return (3, device)
-    if any(k in desc for k in ("CH340", "CH341", "CP210", "FTDI", "STLINK", "USB-SERIAL", "USB SERIAL")):
+        return (4, device)
+    if any(k in desc for k in ("VID_1209", "STM32", "USB 串行设备", "USB SERIAL DEVICE")):
         return (0, device)
-    if "USB" in desc:
+    if any(k in desc for k in ("CH340", "CH341", "CP210", "FTDI", "STLINK", "USB-SERIAL", "USB SERIAL")):
         return (1, device)
-    return (2, device)
+    if "USB" in desc:
+        return (2, device)
+    return (3, device)
 
 
 def list_serial_ports() -> list[str]:

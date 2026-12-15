@@ -9,6 +9,7 @@
 #include "scope_logic.h"
 #include "scope_protocol.h"
 #include "oled_i2c.h"
+#include "usb_cdc.h"
 
 /*
  * v1.2 FreeRTOS Dual-Mode Virtual Instrument Firmware (STM32F103C8T6):
@@ -18,8 +19,8 @@
  * - Internal VREFINT (1.20 V, ADC1_IN17) self-calibration of real VDDA rail + GET_INFO handshake
  */
 
-#define FW_VER_MAJOR    1u
-#define FW_VER_MINOR    2u
+#define FW_VER_MAJOR    2u
+#define FW_VER_MINOR    0u
 #define FW_VER_PATCH    0u
 
 typedef struct {
@@ -71,6 +72,7 @@ static uint8_t  s_oled_present = 0u;
 
 static SemaphoreHandle_t g_dma_done_sem  = NULL;
 static SemaphoreHandle_t g_tx_done_sem   = NULL;
+static SemaphoreHandle_t g_usb_tx_sem    = NULL;
 static SemaphoreHandle_t g_i2c_bus_mutex = NULL;
 static QueueHandle_t     g_oled_queue    = NULL;
 static TaskHandle_t      g_cmd_task      = NULL;
@@ -189,7 +191,12 @@ static void transmit_framed_payload(uint8_t frame_type, uint8_t seq, uint32_t sa
     crc_pos[0] = (uint8_t)(crc & 0xFFu);
     crc_pos[1] = (uint8_t)((crc >> 8) & 0xFFu);
 
-    usart1_tx_dma_block(s_frame.header, (uint16_t)(10u + payload_bytes + 2u));
+    uint16_t total = (uint16_t)(10u + payload_bytes + 2u);
+    if (usb_cdc_is_ready()) {
+        (void)usb_cdc_send_block(s_frame.header, total, 40u);
+    } else {
+        usart1_tx_dma_block(s_frame.header, total);
+    }
 }
 
 static void transmit_info_frame(uint8_t seq, const scope_state_t *st)
@@ -262,7 +269,7 @@ static void vCmdTask(void *arg)
 
         uint8_t rx_byte;
         scope_cmd_t cmd;
-        while (usart1_rx_pop(&rx_byte)) {
+        while (usart1_rx_pop(&rx_byte) || usb_cdc_rx_pop(&rx_byte)) {
             if (scope_cmd_parser_feed(&parser, rx_byte, &cmd)) {
                 oled_msg_t msg;
                 int notify_oled = 0;
@@ -460,9 +467,9 @@ static void vOledTask(void *arg)
         (void)append_str(p, "B");
 
         p = line3;
-        p = append_str(p, "VDDA: ");
+        p = append_str(p, "VDD:");
         p = append_u32(p, cur.vdda_mv);
-        (void)append_str(p, "MV");
+        (void)append_str(p, usb_cdc_is_ready() ? " USB" : " URT");
 
         if (xSemaphoreTake(g_i2c_bus_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
             oled_draw_line(1u, line1);
@@ -501,11 +508,13 @@ int main(void)
 
     g_dma_done_sem  = xSemaphoreCreateBinary();
     g_tx_done_sem   = xSemaphoreCreateBinary();
+    g_usb_tx_sem    = xSemaphoreCreateBinary();
     g_i2c_bus_mutex = xSemaphoreCreateMutex();
     g_oled_queue    = xQueueCreate(1u, sizeof(oled_msg_t));
 
     configASSERT(g_dma_done_sem != NULL);
     configASSERT(g_tx_done_sem != NULL);
+    configASSERT(g_usb_tx_sem != NULL);
     configASSERT(g_i2c_bus_mutex != NULL);
     configASSERT(g_oled_queue != NULL);
 
@@ -519,6 +528,7 @@ int main(void)
     configASSERT(ok == pdPASS);
 
     it_register_cmd_task(g_cmd_task);
+    usb_cdc_init(g_cmd_task, g_usb_tx_sem);
 
     vTaskStartScheduler();
     for (;;) {}
