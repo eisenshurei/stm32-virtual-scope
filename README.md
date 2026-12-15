@@ -1,5 +1,9 @@
 # STM32 Virtual Scope & Logic Analyzer
 
+[![CI](https://github.com/shirleychan0428/stm32-virtual-scope/actions/workflows/ci.yml/badge.svg)](https://github.com/shirleychan0428/stm32-virtual-scope/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/shirleychan0428/stm32-virtual-scope)](https://github.com/shirleychan0428/stm32-virtual-scope/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A portable, dual-mode PC virtual instrument (**12-bit Oscilloscope + 8-Channel Logic Analyzer with I2C/UART Protocol Decoders**) built on **STM32F103C8T6 (FreeRTOS V11.1.0 + SPL + `arm-none-eabi-gcc`)** and **Python (PyQt6 + PyQtGraph)**.
 
 | Oscilloscope Mode (1 kHz Square Wave + FFT) | 8-CH Logic Analyzer Mode (Live OLED I2C ACK + UART Decode) |
