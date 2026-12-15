@@ -39,6 +39,7 @@ C_SOURCES := \
 	src/scope_logic.c \
 	src/oled_i2c.c \
 	src/w25q64_spi.c \
+	src/usb_cdc.c \
 	lib/FreeRTOS/tasks.c \
 	lib/FreeRTOS/queue.c \
 	lib/FreeRTOS/list.c \
