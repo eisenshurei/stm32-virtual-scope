@@ -90,6 +90,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self._serial: Optional[SerialSource] = None
         self._serial_queue: queue.Queue[ScopeFrame] = queue.Queue(maxsize=32)
         self._logic_annotations: List[pg.TextItem] = []
+        self._logic_auto_framed = False
         self._last_frame: Optional[ScopeFrame] = None
         self._vdda_volts: float = 3.300
         self._device_info: Optional[InfoFrame] = None
@@ -258,9 +259,14 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.logic_cursor_chk.toggled.connect(self._on_logic_cursors_toggled)
         logic_ctrl.addWidget(self.logic_cursor_chk)
 
+        logic_ctrl.addSpacing(8)
+        self.logic_fit_btn = QtWidgets.QPushButton("Fit Active")
+        self.logic_fit_btn.clicked.connect(self._fit_logic_active_window)
+        logic_ctrl.addWidget(self.logic_fit_btn)
+
         logic_ctrl.addSpacing(10)
         logic_ctrl.addWidget(
-            QtWidgets.QLabel("Tip: Drag dashed cursors to measure pulse width / period.")
+            QtWidgets.QLabel("Tip: Mouse wheel zooms X-axis; drag to pan.")
         )
         logic_ctrl.addStretch(1)
         self.ctrl_stack.addWidget(logic_ctrl_w)
@@ -323,12 +329,12 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.logic_plot = pg.PlotWidget(title="8-Channel Logic Analyzer (GPIOB: PB8–PB15)")
         self.logic_plot.showGrid(x=True, y=False, alpha=0.25)
         self.logic_plot.setLabel("bottom", "Time", units="ms")
-        self.logic_plot.setYRange(-0.5, 11.8)
+        self.logic_plot.setYRange(-0.5, 15.3)
         self.logic_plot.setMouseEnabled(x=True, y=False)
         left_axis = self.logic_plot.getAxis("left")
-        ticks = [((7 - ch) * 1.45 + 0.4, LOGIC_CH_NAMES[ch]) for ch in range(8)]
+        ticks = [((7 - ch) * 1.85 + 0.38, LOGIC_CH_NAMES[ch]) for ch in range(8)]
         left_axis.setTicks([ticks])
-        left_axis.setWidth(125)
+        left_axis.setWidth(130)
 
         self.logic_curves: List[pg.PlotDataItem] = []
         for ch in range(8):
@@ -371,6 +377,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
     def _reset_stream_stats(self) -> None:
         self._last_seq = None
         self._dropped_frames = 0
+        self._logic_auto_framed = False
         while not self._serial_queue.empty():
             try:
                 self._serial_queue.get_nowait()
@@ -397,6 +404,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.view_stack.setCurrentIndex(1 if is_logic else 0)
         self._populate_rates_for_mode()
         self._reset_stream_stats()
+        self._logic_auto_framed = False
 
         rate = int(self.rate_combo.currentData())
         if is_logic:
@@ -524,6 +532,20 @@ class ScopeWindow(QtWidgets.QMainWindow):
         for cur in (self.logic_t1, self.logic_t2):
             cur.setVisible(checked)
         self._refresh_readout_bar()
+
+    def _fit_logic_active_window(self) -> None:
+        if isinstance(self._last_frame, LogicFrame):
+            bits = self._last_frame.samples_bits
+            diffs = np.flatnonzero(np.diff(bits) != 0)
+            dt_ms = 1000.0 / float(self._last_frame.sample_rate_hz)
+            if diffs.size >= 2:
+                span = max(100, int(diffs[-1] - diffs[0]))
+                pad = max(30, span // 12)
+                x0 = max(0.0, (int(diffs[0]) - pad) * dt_ms)
+                x1 = min((bits.size - 1) * dt_ms, (int(diffs[-1]) + pad) * dt_ms)
+                self.logic_plot.setXRange(x0, x1, padding=0.02)
+            else:
+                self.logic_plot.setXRange(0.0, (bits.size - 1) * dt_ms, padding=0.02)
 
     def _cursor_suffix(self) -> str:
         if not self._is_logic_mode() and self.osc_cursor_chk.isChecked():
@@ -699,16 +721,22 @@ class ScopeWindow(QtWidgets.QMainWindow):
         n = bits.size
         t_ms = np.arange(n, dtype=np.float64) * (1000.0 / float(frame.sample_rate_hz))
 
-        # Step-plot each of the 8 channels stacked vertically
+        # Step-plot each of the 8 channels stacked vertically with generous row spacing
+        row_pitch = 1.85
+        wave_h = 0.78
         for ch in range(8):
             ch_vals = ((bits >> ch) & 1).astype(np.float64)
-            y_base = (7 - ch) * 1.45
-            # Double points for crisp square digital edges
+            y_base = (7 - ch) * row_pitch
             tx = np.repeat(t_ms, 2)[1:]
-            ty = np.repeat(y_base + ch_vals * 0.85, 2)[:-1]
+            ty = np.repeat(y_base + ch_vals * wave_h, 2)[:-1]
             self.logic_curves[ch].setData(tx, ty)
 
-        # Decode protocols & overlay crisp labels
+        # Auto-zoom once onto the active bus burst so all 3 protocols are crisp and uncrowded
+        if not self._logic_auto_framed:
+            self._logic_auto_framed = True
+            self._fit_logic_active_window()
+
+        # Decode protocols & overlay non-overlapping labels above their respective signal lanes
         self._clear_logic_annotations()
         summaries: List[str] = []
 
@@ -717,7 +745,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             sda = (bits >> 1) & 1
             i2c_events = decode_i2c(scl, sda)
             summaries.append(format_i2c_summary(i2c_events))
-            y_i2c = 7 * 1.45 + 1.08
+            y_i2c = 7 * row_pitch + 1.15
             for ev in i2c_events[:24]:
                 mid_t = 0.5 * (t_ms[ev.start_idx] + t_ms[ev.end_idx])
                 color = "#34d399" if ev.ack is True else ("#f87171" if ev.ack is False else "#38bdf8")
@@ -730,7 +758,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
             uart_ch = (bits >> 2) & 1
             uart_bytes = decode_uart(uart_ch, frame.sample_rate_hz, baudrate=115200)
             summaries.append(format_uart_summary(uart_bytes))
-            y_uart = 5 * 1.45 + 1.05
+            y_uart = 5 * row_pitch + 1.15
             for b in uart_bytes[:24]:
                 mid_t = 0.5 * (t_ms[b.start_idx] + t_ms[b.end_idx])
                 short_lbl = chr(b.value) if 32 <= b.value <= 126 else f"{b.value:02X}"
@@ -746,13 +774,19 @@ class ScopeWindow(QtWidgets.QMainWindow):
             spi_mosi = (bits >> 7) & 1
             spi_bytes = decode_spi(spi_cs, spi_sck, spi_miso, spi_mosi)
             summaries.append(format_spi_summary(spi_bytes))
-            y_spi = 1 * 1.45 + 1.05  # above MISO/MOSI rows
+            y_miso = 1 * row_pitch + 1.15  # cleanly above CH6 (MISO)
+            y_mosi = 0 * row_pitch + 1.15  # cleanly above CH7 (MOSI)
             for sb in spi_bytes[:16]:
                 mid_t = 0.5 * (t_ms[sb.start_idx] + t_ms[sb.end_idx])
-                txt = pg.TextItem(sb.label, color="#fb7185", anchor=(0.5, 0.5))
-                txt.setPos(mid_t, y_spi)
-                self.logic_plot.addItem(txt)
-                self._logic_annotations.append(txt)
+                t_miso = pg.TextItem(f"{sb.miso:02X}", color="#f97316", anchor=(0.5, 0.5))
+                t_miso.setPos(mid_t, y_miso)
+                self.logic_plot.addItem(t_miso)
+                self._logic_annotations.append(t_miso)
+
+                t_mosi = pg.TextItem(f"{sb.mosi:02X}", color="#cbd5e1", anchor=(0.5, 0.5))
+                t_mosi.setPos(mid_t, y_mosi)
+                self.logic_plot.addItem(t_mosi)
+                self._logic_annotations.append(t_mosi)
 
         meta = f"Rate: {frame.sample_rate_hz // 1000} kSps  |  Samples: {n}  |  FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
         self._last_logic_base_text = "   |   ".join(summaries + [meta])
