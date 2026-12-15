@@ -16,6 +16,9 @@ void USART1_IRQHandler(void);
 void DMA1_Channel1_IRQHandler(void);
 void DMA1_Channel2_IRQHandler(void);
 void DMA1_Channel4_IRQHandler(void);
+void ADC1_2_IRQHandler(void);
+void TIM4_IRQHandler(void);
+void EXTI9_5_IRQHandler(void);
 
 /* Bind RTOS synchronization objects used by ISRs */
 void it_register_cmd_task(TaskHandle_t task_handle);

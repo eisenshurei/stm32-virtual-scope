@@ -12,7 +12,15 @@ import numpy as np
 from scope.decoders import decode_i2c, decode_uart
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
 from scope.exporter import export_analog_csv, export_logic_csv
-from scope.protocol import FrameParser, LogicFrame, crc16_ccitt, encode_analog_frame, encode_logic_frame
+from scope.protocol import (
+    FrameParser,
+    InfoFrame,
+    LogicFrame,
+    crc16_ccitt,
+    encode_analog_frame,
+    encode_info_frame,
+    encode_logic_frame,
+)
 from scope.sources import MockLogicSource, MockSource, _port_priority
 
 
@@ -120,6 +128,18 @@ class ProtocolAndDspTests(unittest.TestCase):
             self.assertTrue(l_lines[0].startswith("index,time_ms,ch0_pb8"))
             self.assertEqual(len(l_lines), 3)
             self.assertTrue(l_lines[1].endswith(",1,0,1,0,0,0,0,0"))
+
+    def test_info_frame_vrefint_round_trip(self) -> None:
+        wire = encode_info_frame(seq=9, sample_rate_hz=100_000, ver=(1, 2, 0), vdda_mv=3284, free_heap=3512)
+        parser = FrameParser()
+        got = parser.feed(wire[:7]) + parser.feed(wire[7:])
+        self.assertEqual(len(got), 1)
+        self.assertIsInstance(got[0], InfoFrame)
+        info = got[0]
+        assert isinstance(info, InfoFrame)
+        self.assertEqual(info.version_str, "v1.2.0")
+        self.assertAlmostEqual(info.vdda_volts, 3.284, places=3)
+        self.assertEqual(info.free_heap, 3512)
 
 
 if __name__ == "__main__":

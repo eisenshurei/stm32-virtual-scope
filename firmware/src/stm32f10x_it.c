@@ -1,4 +1,6 @@
 #include "stm32f10x_it.h"
+#include "scope_capture.h"
+#include "scope_logic.h"
 #include "stm32f10x.h"
 
 #define RX_RING_MASK 63u /* 64-byte lock-free SPSC ring buffer */
@@ -92,6 +94,21 @@ void DMA1_Channel4_IRQHandler(void)
         }
     }
     portYIELD_FROM_ISR(woken);
+}
+
+void ADC1_2_IRQHandler(void)
+{
+    scope_adc_awd_isr();
+}
+
+void TIM4_IRQHandler(void)
+{
+    scope_tim4_post_isr();
+}
+
+void EXTI9_5_IRQHandler(void)
+{
+    scope_logic_exti8_isr();
 }
 
 int usart1_rx_pop(uint8_t *out)

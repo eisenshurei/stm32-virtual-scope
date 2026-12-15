@@ -11,19 +11,17 @@
 #include "oled_i2c.h"
 
 /*
- * v1.1 FreeRTOS Zero-Copy DMA Dual-Mode Virtual Instrument Firmware (STM32F103C8T6):
- * - CmdTask (prio 3): woken by USART1 RX ISR notification; parses binary host commands.
- * - CaptureTxTask (prio 2): runs TIM2+DMA1_Ch1 (ADC) or TIM2+DMA1_Ch2 (8-CH Logic) using
- *   DMA TC binary semaphore, then transmits the entire CRC-16 frame via USART1 TX DMA1_Ch4
- *   + TC binary semaphore (zero-copy, zero CPU busy-wait for both capture AND transmit!).
- * - OledTask (prio 1): updates 0.96" SSD1306 OLED (mode, rate, live FreeRTOS heap free)
- *   safely via g_i2c_bus_mutex.
+ * v1.2 FreeRTOS Dual-Mode Virtual Instrument Firmware (STM32F103C8T6):
+ * - Zero-copy USART1 TX DMA1_Ch4 + TC binary semaphore
+ * - Circular DMA + hardware triggering (ADC_AnalogWatchdog for OSC, EXTI8 for Logic)
+ *   + TIM4 one-shot 75% post-trigger freeze => exact 25% pre-trigger history
+ * - Internal VREFINT (1.20 V, ADC1_IN17) self-calibration of real VDDA rail + GET_INFO handshake
  */
 
-/* Zero-copy aligned TX/capture frame buffer:
- * _pad[2] puts payload strictly on a 4-byte boundary while header[0..9] + payload + crc[2]
- * sit contiguously in RAM for single-shot DMA1_Channel4 UART transmission.
- */
+#define FW_VER_MAJOR    1u
+#define FW_VER_MINOR    2u
+#define FW_VER_PATCH    0u
+
 typedef struct {
     uint8_t _pad[2];
     uint8_t header[10];
@@ -43,21 +41,33 @@ typedef struct {
     uint8_t  continuous;
     uint8_t  single_req;
     uint8_t  hw_dirty;
+    uint8_t  info_req;
+    uint8_t  trig_mode;       /* SCOPE_TRIG_OFF / AUTO / NORMAL */
+    uint8_t  trig_edge;       /* SCOPE_EDGE_RISING / FALLING */
+    uint16_t trig_level_raw;  /* 0..4095 */
 } scope_state_t;
 
 typedef struct {
     uint8_t  mode;
     uint32_t rate_hz;
+    uint16_t vdda_mv;
 } oled_msg_t;
 
 static scope_state_t s_state = {
-    .mode          = SCOPE_MODE_OSC,
-    .osc_rate_hz   = 100000u,
-    .logic_rate_hz = 500000u,
-    .continuous    = 1u,
-    .single_req    = 0u,
-    .hw_dirty      = 1u
+    .mode           = SCOPE_MODE_OSC,
+    .osc_rate_hz    = 100000u,
+    .logic_rate_hz  = 500000u,
+    .continuous     = 1u,
+    .single_req     = 0u,
+    .hw_dirty       = 1u,
+    .info_req       = 0u,
+    .trig_mode      = SCOPE_TRIG_AUTO,
+    .trig_edge      = SCOPE_EDGE_RISING,
+    .trig_level_raw = 2048u
 };
+
+static uint16_t s_vdda_mv = 3300u;
+static uint8_t  s_oled_present = 0u;
 
 static SemaphoreHandle_t g_dma_done_sem  = NULL;
 static SemaphoreHandle_t g_tx_done_sem   = NULL;
@@ -113,19 +123,15 @@ static void usart1_init(uint32_t baudrate)
     USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
     USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);
 
-    /* Priority 6 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY (5) */
     NVIC_InitTypeDef nvic;
-    nvic.NVIC_IRQChannel = USART1_IRQn;
     nvic.NVIC_IRQChannelPreemptionPriority = 6;
     nvic.NVIC_IRQChannelSubPriority = 0;
     nvic.NVIC_IRQChannelCmd = ENABLE;
+
+    nvic.NVIC_IRQChannel = USART1_IRQn;
     NVIC_Init(&nvic);
 
-    /* DMA1_Channel4 handles USART1_TX */
     nvic.NVIC_IRQChannel = DMA1_Channel4_IRQn;
-    nvic.NVIC_IRQChannelPreemptionPriority = 6;
-    nvic.NVIC_IRQChannelSubPriority = 0;
-    nvic.NVIC_IRQChannelCmd = ENABLE;
     NVIC_Init(&nvic);
 
     USART_Cmd(USART1, ENABLE);
@@ -157,7 +163,6 @@ static void usart1_tx_dma_block(const uint8_t *data, uint16_t len)
     DMA_ITConfig(DMA1_Channel4, DMA_IT_TC, ENABLE);
     DMA_Cmd(DMA1_Channel4, ENABLE);
 
-    /* Block cleanly while DMA1_Ch4 streams the frame (~22 ms @ 921600 bps) */
     (void)xSemaphoreTake(g_tx_done_sem, pdMS_TO_TICKS(500));
 
     DMA_ITConfig(DMA1_Channel4, DMA_IT_TC, DISABLE);
@@ -179,7 +184,6 @@ static void transmit_framed_payload(uint8_t frame_type, uint8_t seq, uint32_t sa
     s_frame.header[8] = (uint8_t)(count & 0xFFu);
     s_frame.header[9] = (uint8_t)((count >> 8) & 0xFFu);
 
-    /* CRC covers header[2..9] + contiguous payload_bytes */
     uint16_t crc = scope_crc16_buffer(&s_frame.header[2], 8u + (uint32_t)payload_bytes);
     uint8_t *crc_pos = &s_frame.payload.logic[payload_bytes];
     crc_pos[0] = (uint8_t)(crc & 0xFFu);
@@ -188,7 +192,35 @@ static void transmit_framed_payload(uint8_t frame_type, uint8_t seq, uint32_t sa
     usart1_tx_dma_block(s_frame.header, (uint16_t)(10u + payload_bytes + 2u));
 }
 
-/* Lightweight unsigned integer append to avoid pulling heavy printf into Flash */
+static void transmit_info_frame(uint8_t seq, const scope_state_t *st)
+{
+    /* Refresh real VDDA via internal 1.20 V VREFINT safely while ADC DMA is idle */
+    s_vdda_mv = scope_measure_vdda_mv();
+
+    uint8_t caps = SCOPE_CAP_HW_TRIG | SCOPE_CAP_PRE_TRIG | SCOPE_CAP_VREFINT | SCOPE_CAP_TX_DMA;
+    if (s_oled_present) {
+        caps |= SCOPE_CAP_OLED;
+    }
+    uint16_t heap_free = (uint16_t)xPortGetFreeHeapSize();
+
+    uint8_t *p = s_frame.payload.logic;
+    p[0]  = FW_VER_MAJOR;
+    p[1]  = FW_VER_MINOR;
+    p[2]  = FW_VER_PATCH;
+    p[3]  = caps;
+    p[4]  = (uint8_t)(s_vdda_mv & 0xFFu);
+    p[5]  = (uint8_t)((s_vdda_mv >> 8) & 0xFFu);
+    p[6]  = (uint8_t)(heap_free & 0xFFu);
+    p[7]  = (uint8_t)((heap_free >> 8) & 0xFFu);
+    p[8]  = st->trig_mode;
+    p[9]  = st->trig_edge;
+    p[10] = (uint8_t)(st->trig_level_raw & 0xFFu);
+    p[11] = (uint8_t)((st->trig_level_raw >> 8) & 0xFFu);
+
+    uint32_t rate = (st->mode == SCOPE_MODE_OSC) ? scope_capture_get_rate() : scope_logic_get_rate();
+    transmit_framed_payload(SCOPE_FRAME_INFO, seq, rate, 12u, 12u);
+}
+
 static char *append_str(char *dst, const char *src)
 {
     while (*src) {
@@ -261,6 +293,22 @@ static void vCmdTask(void *arg)
                         wake_cap = 1;
                     }
                     break;
+                case SCOPE_CMD_SET_TRIGGER:
+                    if (cmd.len == 4u && cmd.arg[0] <= SCOPE_TRIG_NORMAL && cmd.arg[1] <= SCOPE_EDGE_FALLING) {
+                        s_state.trig_mode = cmd.arg[0];
+                        s_state.trig_edge = cmd.arg[1];
+                        uint16_t lvl = (uint16_t)cmd.arg[2] | ((uint16_t)cmd.arg[3] << 8);
+                        if (lvl > 4095u) {
+                            lvl = 4095u;
+                        }
+                        s_state.trig_level_raw = lvl;
+                        wake_cap = 1;
+                    }
+                    break;
+                case SCOPE_CMD_GET_INFO:
+                    s_state.info_req = 1u;
+                    wake_cap = 1;
+                    break;
                 case SCOPE_CMD_SINGLE:
                     s_state.continuous = 0u;
                     s_state.single_req = 1u;
@@ -280,6 +328,7 @@ static void vCmdTask(void *arg)
                 }
                 msg.mode = s_state.mode;
                 msg.rate_hz = (s_state.mode == SCOPE_MODE_OSC) ? s_state.osc_rate_hz : s_state.logic_rate_hz;
+                msg.vdda_mv = s_vdda_mv;
                 taskEXIT_CRITICAL();
 
                 if (notify_oled && g_oled_queue != NULL) {
@@ -306,8 +355,21 @@ static void vCaptureTxTask(void *arg)
         if (s_state.single_req) {
             s_state.single_req = 0u;
         }
+        if (s_state.info_req) {
+            s_state.info_req = 0u;
+        }
         s_state.hw_dirty = 0u;
         taskEXIT_CRITICAL();
+
+        if (snap.info_req) {
+            transmit_info_frame(seq++, &snap);
+            oled_msg_t msg = {
+                .mode = snap.mode,
+                .rate_hz = (snap.mode == SCOPE_MODE_OSC) ? snap.osc_rate_hz : snap.logic_rate_hz,
+                .vdda_mv = s_vdda_mv
+            };
+            (void)xQueueOverwrite(g_oled_queue, &msg);
+        }
 
         if (!snap.continuous && !snap.single_req) {
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
@@ -318,7 +380,25 @@ static void vCaptureTxTask(void *arg)
             if (snap.hw_dirty) {
                 scope_capture_set_rate(snap.osc_rate_hz);
             }
-            if (scope_capture_block(s_frame.payload.adc, SCOPE_CAPTURE_SAMPLES, g_dma_done_sem)) {
+            int ok;
+            if (snap.trig_mode == SCOPE_TRIG_OFF) {
+                ok = scope_capture_block(s_frame.payload.adc, SCOPE_CAPTURE_SAMPLES, g_dma_done_sem);
+            } else {
+                uint8_t is_normal = (snap.trig_mode == SCOPE_TRIG_NORMAL) ? 1u : 0u;
+                uint32_t timeout  = is_normal ? 200u : 120u;
+                ok = scope_capture_hw_triggered(s_frame.payload.adc, SCOPE_CAPTURE_SAMPLES,
+                                                snap.trig_edge, snap.trig_level_raw,
+                                                is_normal, timeout, g_dma_done_sem);
+                /* If SINGLE + NORMAL timed out without edge, re-arm single_req */
+                if (!ok && snap.single_req && is_normal) {
+                    taskENTER_CRITICAL();
+                    if (!s_state.continuous) {
+                        s_state.single_req = 1u;
+                    }
+                    taskEXIT_CRITICAL();
+                }
+            }
+            if (ok) {
                 transmit_framed_payload(SCOPE_FRAME_ANALOG, seq++, scope_capture_get_rate(),
                                         SCOPE_CAPTURE_SAMPLES, SCOPE_CAPTURE_SAMPLES * 2u);
                 led_toggle();
@@ -329,7 +409,15 @@ static void vCaptureTxTask(void *arg)
                 if (snap.hw_dirty) {
                     scope_logic_set_rate(snap.logic_rate_hz);
                 }
-                int ok = scope_logic_capture_block(s_frame.payload.logic, SCOPE_LOGIC_SAMPLES, demo, g_dma_done_sem);
+                int ok;
+                if (!demo && snap.trig_mode != SCOPE_TRIG_OFF) {
+                    uint8_t is_normal = (snap.trig_mode == SCOPE_TRIG_NORMAL) ? 1u : 0u;
+                    ok = scope_logic_capture_hw_triggered(s_frame.payload.logic, SCOPE_LOGIC_SAMPLES,
+                                                          snap.trig_edge, is_normal,
+                                                          is_normal ? 200u : 120u, g_dma_done_sem);
+                } else {
+                    ok = scope_logic_capture_block(s_frame.payload.logic, SCOPE_LOGIC_SAMPLES, demo, g_dma_done_sem);
+                }
                 xSemaphoreGive(g_i2c_bus_mutex);
 
                 if (ok) {
@@ -342,11 +430,11 @@ static void vCaptureTxTask(void *arg)
     }
 }
 
-/* ---------------- Task 3: OLED Live Status & RTOS Heap Monitor (Low Priority) ---------------- */
+/* ---------------- Task 3: OLED Live Status, VDDA & RTOS Heap Monitor ---------------- */
 static void vOledTask(void *arg)
 {
     (void)arg;
-    oled_msg_t cur = { .mode = SCOPE_MODE_OSC, .rate_hz = 100000u };
+    oled_msg_t cur = { .mode = SCOPE_MODE_OSC, .rate_hz = 100000u, .vdda_mv = s_vdda_mv };
 
     for (;;) {
         oled_msg_t incoming;
@@ -360,23 +448,26 @@ static void vOledTask(void *arg)
 
         char line1[20];
         char line2[20];
+        char line3[20];
         char *p = line1;
-        if (cur.mode == SCOPE_MODE_OSC) {
-            p = append_str(p, "MODE: OSC ");
-        } else {
-            p = append_str(p, "MODE: LOG ");
-        }
+        p = append_str(p, (cur.mode == SCOPE_MODE_OSC) ? "MODE: OSC " : "MODE: LOG ");
         p = append_u32(p, cur.rate_hz / 1000u);
         (void)append_str(p, "K");
 
         p = line2;
         p = append_str(p, "HEAP: ");
         p = append_u32(p, (uint32_t)xPortGetFreeHeapSize());
-        (void)append_str(p, "B DMA");
+        (void)append_str(p, "B");
+
+        p = line3;
+        p = append_str(p, "VDDA: ");
+        p = append_u32(p, cur.vdda_mv);
+        (void)append_str(p, "MV");
 
         if (xSemaphoreTake(g_i2c_bus_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
             oled_draw_line(1u, line1);
             oled_draw_line(2u, line2);
+            oled_draw_line(3u, line3);
             xSemaphoreGive(g_i2c_bus_mutex);
         }
     }
@@ -402,10 +493,11 @@ int main(void)
 
     led_init();
     usart1_init(921600u);
-    (void)oled_init();
+    s_oled_present = (uint8_t)oled_init();
     scope_test_pwm_init(1000u);
     scope_logic_init(500000u);
     scope_capture_init(100000u);
+    s_vdda_mv = scope_measure_vdda_mv();
 
     g_dma_done_sem  = xSemaphoreCreateBinary();
     g_tx_done_sem   = xSemaphoreCreateBinary();

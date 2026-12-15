@@ -1,15 +1,23 @@
+#include <string.h>
 #include "scope_logic.h"
+#include "scope_capture.h"
+#include "scope_protocol.h"
 #include "oled_i2c.h"
 #include "stm32f10x.h"
+#include "task.h"
+
+extern uint8_t *scope_shared_ring_u8(void);
 
 static uint32_t s_logic_rate_hz = 500000u;
+static volatile uint8_t s_exti_armed = 0u;
+static volatile uint16_t s_logic_trig_idx = 0u;
+static SemaphoreHandle_t s_logic_post_sem = NULL;
 
 static void usart3_demo_init(void)
 {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART3, ENABLE);
 
-    /* PB10 = USART3_TX (CH2 on logic analyzer) */
     GPIO_InitTypeDef gpio;
     gpio.GPIO_Pin = GPIO_Pin_10;
     gpio.GPIO_Mode = GPIO_Mode_AF_PP;
@@ -29,7 +37,7 @@ static void usart3_demo_init(void)
 
 static void configure_passive_inputs(void)
 {
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_AFIO, ENABLE);
 
     GPIO_InitTypeDef gpio;
     gpio.GPIO_Pin = GPIO_Pin_8 | GPIO_Pin_9 | GPIO_Pin_10 | GPIO_Pin_11
@@ -42,16 +50,12 @@ static void configure_demo_pins(void)
 {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
-    /* CH3..CH7 (PB11..PB15): pull-up inputs */
     GPIO_InitTypeDef gpio;
     gpio.GPIO_Pin = GPIO_Pin_11 | GPIO_Pin_12 | GPIO_Pin_13 | GPIO_Pin_14 | GPIO_Pin_15;
     gpio.GPIO_Mode = GPIO_Mode_IPU;
     GPIO_Init(GPIOB, &gpio);
 
-    /* CH0/CH1 (PB8/PB9): I2C bus (Open-Drain if OLED attached, else push-pull) */
     oled_bus_prepare();
-
-    /* CH2 (PB10): hardware USART3 TX @ 115200 bps */
     usart3_demo_init();
 }
 
@@ -106,20 +110,41 @@ uint32_t scope_logic_get_rate(void)
 
 void scope_logic_init(uint32_t sample_rate_hz)
 {
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_AFIO, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
     RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
 
     configure_demo_pins();
     s_logic_rate_hz = sample_rate_hz;
 
-    /* Enable DMA1_Channel2 IRQ at priority 6 (>= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY) */
     NVIC_InitTypeDef nvic;
-    nvic.NVIC_IRQChannel = DMA1_Channel2_IRQn;
     nvic.NVIC_IRQChannelPreemptionPriority = 6;
     nvic.NVIC_IRQChannelSubPriority = 0;
     nvic.NVIC_IRQChannelCmd = ENABLE;
+
+    nvic.NVIC_IRQChannel = DMA1_Channel2_IRQn;
     NVIC_Init(&nvic);
+
+    nvic.NVIC_IRQChannel = EXTI9_5_IRQn;
+    NVIC_Init(&nvic);
+}
+
+void scope_logic_exti8_isr(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line8) != RESET) {
+        EXTI_ClearITPendingBit(EXTI_Line8);
+        if (s_exti_armed) {
+            s_exti_armed = 0u;
+            /* Disable EXTI8 immediately */
+            EXTI->IMR &= ~EXTI_Line8;
+
+            uint16_t rem = (uint16_t)DMA_GetCurrDataCounter(DMA1_Channel2);
+            s_logic_trig_idx = (uint16_t)((SCOPE_LOGIC_SAMPLES - rem - 1u) & (SCOPE_LOGIC_SAMPLES - 1u));
+
+            uint32_t post = SCOPE_LOGIC_SAMPLES - SCOPE_LOGIC_PRE_SAMPLES;
+            scope_post_timer_start(s_logic_rate_hz, post, 1u, s_logic_post_sem);
+        }
+    }
 }
 
 static void delay_short_us(uint32_t us)
@@ -137,7 +162,6 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
         configure_passive_inputs();
     }
 
-    /* Ensure TIM2 is programmed for logic rate and ADC DMA is off */
     scope_logic_set_rate(s_logic_rate_hz);
     DMA_Cmd(DMA1_Channel1, DISABLE);
     DMA_Cmd(DMA1_Channel2, DISABLE);
@@ -146,7 +170,6 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
 
     (void)xSemaphoreTake(done_sem, 0);
 
-    /* DMA1_Channel2 is triggered by TIM2_UP; read high byte of GPIOB->IDR (PB8..PB15) */
     DMA_InitTypeDef dma;
     DMA_StructInit(&dma);
     dma.DMA_PeripheralBaseAddr = ((uint32_t)&GPIOB->IDR) + 1u;
@@ -171,10 +194,8 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
     TIM_Cmd(TIM2, ENABLE);
 
     if (emit_demo_bus) {
-        /* Lead-in idle high time (~120 us) so START edges sit cleanly inside the capture */
         delay_short_us(120u);
 
-        /* Burst 5 bytes "STM32" on hardware USART3 (PB10, 115200 bps, ~434 us total) */
         static const char msg[] = "STM32";
         for (uint32_t i = 0; i < 5u; i++) {
             while (USART_GetFlagStatus(USART3, USART_FLAG_TXE) == RESET) {}
@@ -182,7 +203,6 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
         }
         while (USART_GetFlagStatus(USART3, USART_FLAG_TC) == RESET) {}
 
-        /* Emit a real SSD1306 I2C command transaction on PB8/PB9 (~800 us) */
         oled_emit_probe_transaction();
     }
 
@@ -194,4 +214,104 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
     DMA_Cmd(DMA1_Channel2, DISABLE);
     DMA_ClearFlag(DMA1_FLAG_TC2);
     return (ok == pdTRUE) ? 1 : 0;
+}
+
+int scope_logic_capture_hw_triggered(uint8_t *out_buf, uint16_t count,
+                                     uint8_t edge, uint8_t is_normal_mode,
+                                     uint32_t timeout_ms, SemaphoreHandle_t done_sem)
+{
+    if (count != SCOPE_LOGIC_SAMPLES) {
+        return scope_logic_capture_block(out_buf, count, 0, done_sem);
+    }
+
+    uint8_t *ring = scope_shared_ring_u8();
+    configure_passive_inputs();
+    scope_logic_set_rate(s_logic_rate_hz);
+
+    TIM_Cmd(TIM4, DISABLE);
+    TIM_ITConfig(TIM4, TIM_IT_Update, DISABLE);
+    EXTI->IMR &= ~EXTI_Line8;
+    DMA_Cmd(DMA1_Channel1, DISABLE);
+    DMA_Cmd(DMA1_Channel2, DISABLE);
+    DMA_ITConfig(DMA1_Channel2, DMA_IT_TC, DISABLE);
+    DMA_ClearFlag(DMA1_FLAG_GL2);
+    (void)xSemaphoreTake(done_sem, 0);
+
+    /* Circular DMA into shared 2 KB ring buffer */
+    DMA_InitTypeDef dma;
+    DMA_StructInit(&dma);
+    dma.DMA_PeripheralBaseAddr = ((uint32_t)&GPIOB->IDR) + 1u;
+    dma.DMA_MemoryBaseAddr = (uint32_t)ring;
+    dma.DMA_DIR = DMA_DIR_PeripheralSRC;
+    dma.DMA_BufferSize = SCOPE_LOGIC_SAMPLES;
+    dma.DMA_PeripheralInc = DMA_PeripheralInc_Disable;
+    dma.DMA_MemoryInc = DMA_MemoryInc_Enable;
+    dma.DMA_PeripheralDataSize = DMA_PeripheralDataSize_Byte;
+    dma.DMA_MemoryDataSize = DMA_MemoryDataSize_Byte;
+    dma.DMA_Mode = DMA_Mode_Circular;
+    dma.DMA_Priority = DMA_Priority_VeryHigh;
+    dma.DMA_M2M = DMA_M2M_Disable;
+    DMA_Init(DMA1_Channel2, &dma);
+
+    TIM_ClearFlag(TIM2, TIM_FLAG_Update);
+    TIM_DMACmd(TIM2, TIM_DMA_Update, ENABLE);
+    DMA_Cmd(DMA1_Channel2, ENABLE);
+    TIM_SetCounter(TIM2, 0);
+    TIM_Cmd(TIM2, ENABLE);
+
+    /* Fill at least 25% pre-trigger history (512 samples) */
+    uint32_t pre_wait_ms = (uint32_t)(((uint64_t)SCOPE_LOGIC_PRE_SAMPLES * 1000ULL) / s_logic_rate_hz) + 1u;
+    if (pre_wait_ms > 2u) {
+        vTaskDelay(pdMS_TO_TICKS(pre_wait_ms));
+    } else {
+        while ((SCOPE_LOGIC_SAMPLES - DMA_GetCurrDataCounter(DMA1_Channel2)) < SCOPE_LOGIC_PRE_SAMPLES) {
+            taskYIELD();
+        }
+    }
+
+    /* Arm EXTI8 on PB8 (CH0) */
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOB, GPIO_PinSource8);
+    EXTI_InitTypeDef exti;
+    exti.EXTI_Line = EXTI_Line8;
+    exti.EXTI_Mode = EXTI_Mode_Interrupt;
+    exti.EXTI_Trigger = (edge == SCOPE_EDGE_FALLING) ? EXTI_Trigger_Falling : EXTI_Trigger_Rising;
+    exti.EXTI_LineCmd = ENABLE;
+    s_logic_post_sem = done_sem;
+    s_exti_armed = 1u;
+    EXTI_ClearITPendingBit(EXTI_Line8);
+    EXTI_Init(&exti);
+
+    BaseType_t ok = xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms));
+
+    /* Clean disarm */
+    s_exti_armed = 0u;
+    EXTI->IMR &= ~EXTI_Line8;
+    TIM_ITConfig(TIM4, TIM_IT_Update, DISABLE);
+    TIM_Cmd(TIM4, DISABLE);
+    TIM_Cmd(TIM2, DISABLE);
+    TIM_DMACmd(TIM2, TIM_DMA_Update, DISABLE);
+    DMA_Cmd(DMA1_Channel2, DISABLE);
+
+    if (ok != pdTRUE) {
+        if (is_normal_mode) {
+            return 0;
+        }
+        uint16_t rem = (uint16_t)DMA_GetCurrDataCounter(DMA1_Channel2);
+        uint16_t start = (uint16_t)((SCOPE_LOGIC_SAMPLES - rem) & (SCOPE_LOGIC_SAMPLES - 1u));
+        uint16_t first = (uint16_t)(SCOPE_LOGIC_SAMPLES - start);
+        memcpy(out_buf, &ring[start], first);
+        if (start > 0u) {
+            memcpy(&out_buf[first], &ring[0], start);
+        }
+        return 1;
+    }
+
+    uint16_t start = (uint16_t)((s_logic_trig_idx + SCOPE_LOGIC_SAMPLES - SCOPE_LOGIC_PRE_SAMPLES)
+                                & (SCOPE_LOGIC_SAMPLES - 1u));
+    uint16_t first = (uint16_t)(SCOPE_LOGIC_SAMPLES - start);
+    memcpy(out_buf, &ring[start], first);
+    if (start > 0u) {
+        memcpy(&out_buf[first], &ring[0], start);
+    }
+    return 1;
 }
