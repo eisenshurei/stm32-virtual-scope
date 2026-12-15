@@ -48,6 +48,7 @@ C_SOURCES := \
 	lib/STM32F10x_StdPeriph_Driver/src/misc.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_adc.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_dma.c \
+	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_exti.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_gpio.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_rcc.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_tim.c \

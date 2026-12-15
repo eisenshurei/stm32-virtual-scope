@@ -10,16 +10,32 @@
 
 #define SCOPE_FRAME_ANALOG      0x01u
 #define SCOPE_FRAME_LOGIC       0x02u
+#define SCOPE_FRAME_INFO        0x80u
 
 #define SCOPE_CMD_SET_RATE      0x01u
 #define SCOPE_CMD_SINGLE        0x02u
 #define SCOPE_CMD_START_CONT    0x03u
 #define SCOPE_CMD_STOP          0x04u
 #define SCOPE_CMD_SET_MODE      0x05u
+#define SCOPE_CMD_GET_INFO      0x06u
+#define SCOPE_CMD_SET_TRIGGER   0x07u
 
 #define SCOPE_MODE_OSC          0x00u
 #define SCOPE_MODE_LOGIC        0x01u
 #define SCOPE_MODE_LOGIC_DEMO   0x02u
+
+#define SCOPE_TRIG_OFF          0x00u
+#define SCOPE_TRIG_AUTO         0x01u
+#define SCOPE_TRIG_NORMAL       0x02u
+
+#define SCOPE_EDGE_RISING       0x00u
+#define SCOPE_EDGE_FALLING      0x01u
+
+#define SCOPE_CAP_HW_TRIG       (1u << 0)
+#define SCOPE_CAP_PRE_TRIG      (1u << 1)
+#define SCOPE_CAP_VREFINT       (1u << 2)
+#define SCOPE_CAP_TX_DMA        (1u << 3)
+#define SCOPE_CAP_OLED          (1u << 4)
 
 #define SCOPE_CMD_MAX_ARG       16u
 

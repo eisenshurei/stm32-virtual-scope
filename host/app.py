@@ -21,14 +21,22 @@ from scope.decoders import (
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
 from scope.exporter import export_analog_csv, export_logic_csv
 from scope.protocol import (
+    EDGE_FALLING,
+    EDGE_RISING,
     MODE_LOGIC_DEMO,
     MODE_LOGIC_PASSIVE,
     MODE_OSC,
+    TRIG_AUTO,
+    TRIG_NORMAL,
+    TRIG_OFF,
     AnalogFrame,
+    InfoFrame,
     LogicFrame,
     ScopeFrame,
+    cmd_get_info,
     cmd_set_mode,
     cmd_set_sample_rate,
+    cmd_set_trigger,
     cmd_single_capture,
     cmd_start_continuous,
     cmd_stop,
@@ -81,6 +89,8 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self._serial_queue: queue.Queue[ScopeFrame] = queue.Queue(maxsize=32)
         self._logic_annotations: List[pg.TextItem] = []
         self._last_frame: Optional[ScopeFrame] = None
+        self._vdda_volts: float = 3.300
+        self._device_info: Optional[InfoFrame] = None
         self._last_osc_base_text = "Waiting for frames..."
         self._last_logic_base_text = "Waiting for frames..."
 
@@ -187,12 +197,17 @@ class ScopeWindow(QtWidgets.QMainWindow):
         osc_ctrl.addWidget(self.freq_spin)
 
         osc_ctrl.addSpacing(14)
-        self.trig_chk = QtWidgets.QCheckBox("Trigger")
-        self.trig_chk.setChecked(True)
-        osc_ctrl.addWidget(self.trig_chk)
+        osc_ctrl.addWidget(QtWidgets.QLabel("HW Trig:"))
+        self.hw_trig_combo = QtWidgets.QComboBox()
+        self.hw_trig_combo.addItem("AUTO (25% Pre)", TRIG_AUTO)
+        self.hw_trig_combo.addItem("NORMAL (25% Pre)", TRIG_NORMAL)
+        self.hw_trig_combo.addItem("OFF (SW Trig)", TRIG_OFF)
+        self.hw_trig_combo.currentIndexChanged.connect(self._send_hw_trigger)
+        osc_ctrl.addWidget(self.hw_trig_combo)
 
         self.edge_combo = QtWidgets.QComboBox()
         self.edge_combo.addItems(["rising", "falling"])
+        self.edge_combo.currentIndexChanged.connect(self._send_hw_trigger)
         osc_ctrl.addWidget(self.edge_combo)
 
         osc_ctrl.addWidget(QtWidgets.QLabel("Level (V):"))
@@ -264,6 +279,11 @@ class ScopeWindow(QtWidgets.QMainWindow):
             pos=1.65, angle=0, pen=pg.mkPen("#f59e0b", width=1, style=QtCore.Qt.PenStyle.DashLine)
         )
         self.time_plot.addItem(self.trig_line)
+        self.pre_trig_line = pg.InfiniteLine(
+            pos=2.56, angle=90, pen=pg.mkPen("#10b981", width=1, style=QtCore.Qt.PenStyle.DotLine),
+            label="HW Trig (25%)", labelOpts={"position": 0.92, "color": "#10b981"}
+        )
+        self.time_plot.addItem(self.pre_trig_line)
 
         # Interactive Oscilloscope Cursors (T1/T2 vertical, V1/V2 horizontal)
         t_pen = pg.mkPen("#22d3ee", width=1.4, style=QtCore.Qt.PenStyle.DashDotLine)
@@ -423,9 +443,11 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self._serial.start()
             self._serial.write(cmd_set_mode(self._current_mode()))
             self._serial.write(cmd_set_sample_rate(int(self.rate_combo.currentData())))
+            self._send_hw_trigger()
+            self._serial.write(cmd_get_info())
             self._serial.write(cmd_start_continuous())
             self.connect_btn.setText("Disconnect")
-            self.statusBar().showMessage(f"Connected to {port} @ {baud} bps", 3000)
+            self.statusBar().showMessage(f"Connected to {port} @ {baud} bps (handshaking...)", 3000)
         except Exception as exc:
             self._serial = None
             self.statusBar().showMessage(f"Failed to open {port}: {exc}", 5000)
@@ -473,6 +495,15 @@ class ScopeWindow(QtWidgets.QMainWindow):
 
     def _on_trig_level_changed(self, val: float) -> None:
         self.trig_line.setValue(val)
+        self._send_hw_trigger()
+
+    def _send_hw_trigger(self) -> None:
+        if self._serial is None:
+            return
+        tmode = int(self.hw_trig_combo.currentData())
+        edge = EDGE_FALLING if self.edge_combo.currentText() == "falling" else EDGE_RISING
+        level_raw = int(round((self.trig_spin.value() / max(0.5, self._vdda_volts)) * 4095.0))
+        self._serial.write(cmd_set_trigger(tmode, edge, level_raw))
 
     def _on_fft_toggled(self, checked: bool) -> None:
         self.fft_plot.setVisible(checked)
@@ -558,7 +589,9 @@ class ScopeWindow(QtWidgets.QMainWindow):
         else:
             while not self._serial_queue.empty():
                 cand = self._serial_queue.get_nowait()
-                if self._is_logic_mode() and isinstance(cand, LogicFrame):
+                if isinstance(cand, InfoFrame):
+                    self._handle_info_frame(cand)
+                elif self._is_logic_mode() and isinstance(cand, LogicFrame):
                     frame = cand
                 elif not self._is_logic_mode() and isinstance(cand, AnalogFrame):
                     frame = cand
@@ -595,18 +628,36 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self._fps_t0 = now
         return dropped
 
+    def _handle_info_frame(self, info: InfoFrame) -> None:
+        self._device_info = info
+        if 2.5 <= info.vdda_volts <= 3.7:
+            self._vdda_volts = info.vdda_volts
+        self.statusBar().showMessage(
+            f"STM32 {info.version_str} | VREFINT VDDA={info.vdda_volts:.3f} V | RTOS Heap={info.free_heap} B",
+            6000,
+        )
+
     def _render_analog_frame(self, frame: AnalogFrame) -> None:
         dropped = self._update_fps_and_drops(frame.seq)
 
-        volts = raw_to_volts(frame.samples_raw)
-        display_len = min(512, volts.size)
-        windowed, triggered = slice_triggered(
-            volts,
-            window_len=display_len,
-            level=self.trig_spin.value(),
-            edge=self.edge_combo.currentText(),  # type: ignore[arg-type]
-            enabled=self.trig_chk.isChecked(),
-        )
+        volts = raw_to_volts(frame.samples_raw, vref=self._vdda_volts)
+        hw_trig_active = (not self._is_mock()) and (int(self.hw_trig_combo.currentData()) != TRIG_OFF)
+        if hw_trig_active:
+            # Hardware circular DMA already placed the trigger edge at index 256 (25% pre-trigger)
+            windowed = volts
+            triggered = True
+            self.pre_trig_line.setVisible(True)
+            self.pre_trig_line.setValue(256.0 * 1000.0 / float(frame.sample_rate_hz))
+        else:
+            self.pre_trig_line.setVisible(False)
+            display_len = min(512, volts.size)
+            windowed, triggered = slice_triggered(
+                volts,
+                window_len=display_len,
+                level=self.trig_spin.value(),
+                edge=self.edge_combo.currentText(),  # type: ignore[arg-type]
+                enabled=True,
+            )
 
         t_ms = np.arange(windowed.size, dtype=np.float64) * (1000.0 / float(frame.sample_rate_hz))
         self.time_curve.setData(t_ms, windowed)
@@ -617,11 +668,15 @@ class ScopeWindow(QtWidgets.QMainWindow):
 
         meas = compute_measurements(volts, frame.sample_rate_hz)
         freq_str = f"{meas.freq_hz:8.1f} Hz" if meas.freq_hz is not None else "     -- Hz"
-        trig_str = "LOCKED" if triggered else ("FREE" if not self.trig_chk.isChecked() else "AUTO")
+        trig_mode_val = int(self.hw_trig_combo.currentData())
+        if hw_trig_active:
+            trig_str = "HW-NORM" if trig_mode_val == TRIG_NORMAL else "HW-AUTO"
+        else:
+            trig_str = "SW-LOCK" if triggered else "SW-AUTO"
         self._last_osc_base_text = (
             f"Freq: {freq_str}  |  Vpp: {meas.v_pp:.3f} V  |  "
             f"Vmax: {meas.v_max:.3f} V  |  Vmin: {meas.v_min:.3f} V  |  "
-            f"Vavg: {meas.v_avg:.3f} V  |  Trig: {trig_str}  |  "
+            f"VDDA: {self._vdda_volts:.3f} V  |  Trig: {trig_str}  |  "
             f"FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
         )
         self._refresh_readout_bar()

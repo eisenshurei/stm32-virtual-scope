@@ -1,6 +1,6 @@
-# Binary Frame Protocol (v0.2)
+# Binary Frame Protocol (v1.2)
 
-Used between the STM32F103C8T6 firmware and the Python host over UART (`921600 bps` default; `115200 bps` also supported for bring-up; upgradable to USB CDC without changing the framing). Backward-compatible with v0.1.
+Used between the STM32F103C8T6 firmware and the Python host over UART (`921600 bps` default; `115200 bps` also supported for bring-up; upgradable to USB CDC without changing the framing). Backward-compatible with v0.1/v0.2.
 
 All multi-byte integers are **little-endian**.
 
@@ -48,6 +48,20 @@ Default channel assignments on STM32F103C8T6:
 - `CH2 (PB10)`: Built-in `UART` self-test TX (`115200` bps 8N1)
 - `CH3..CH7 (PB11..PB15)`: General-purpose 3.3 V logic inputs
 
+## 2.6. MCU → PC: Device Info / Calibration Frame (v1.2)
+
+Sent in response to `CMD_GET_INFO (0x06)` using the same framing (`TYPE = 0x80`, `COUNT = 12` bytes payload):
+
+| Payload Offset | Size | Field | Description |
+|---|---|---|---|
+| 0..2 | 3 | `VER_MAJOR/MINOR/PATCH` | Firmware semantic version (`uint8[3]`) |
+| 3 | 1 | `CAPS` | Bitmask: `bit0=HW_TRIG`, `bit1=PRE_TRIG`, `bit2=VREFINT`, `bit3=TX_DMA`, `bit4=OLED` |
+| 4 | 2 | `VDDA_MV` | Measured analog supply rail in mV via internal `VREFINT (1.20 V)` (`uint16`) |
+| 6 | 2 | `FREE_HEAP` | Current FreeRTOS free heap bytes (`uint16`) |
+| 8 | 1 | `TRIG_MODE` | `0=OFF`, `1=AUTO`, `2=NORMAL` |
+| 9 | 1 | `TRIG_EDGE` | `0=RISING`, `1=FALLING` |
+| 10 | 2 | `TRIG_LEVEL_RAW` | 12-bit hardware trigger threshold (`0..4095`, `uint16`) |
+
 ## 3. PC → MCU: Control Command Frame
 
 | Offset | Size (bytes) | Field | Description |
@@ -67,3 +81,5 @@ Default channel assignments on STM32F103C8T6:
 | `0x03` | `START_CONTINUOUS` | none | Continuously capture and transmit blocks |
 | `0x04` | `STOP` | none | Stop active capture |
 | `0x05` | `SET_MODE` | `uint8` | `0x00` = Oscilloscope (ADC), `0x01` = Logic Analyzer (8-CH passive), `0x02` = Logic Analyzer + I2C/UART bus activity trigger |
+| `0x06` | `GET_INFO` | none | Reply with `TYPE=0x80` device info + `VREFINT`-calibrated `VDDA_MV` |
+| `0x07` | `SET_TRIGGER` | `u8 mode, u8 edge, u16 level` (4 B) | Configure on-chip hardware trigger (`mode`: `0=OFF`, `1=AUTO`, `2=NORMAL`; `edge`: `0=RISING`, `1=FALLING`) |
