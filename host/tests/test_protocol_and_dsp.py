@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from scope.decoders import decode_i2c, decode_uart
+from scope.decoders import decode_i2c, decode_spi, decode_uart, format_spi_summary
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
 from scope.exporter import export_analog_csv, export_logic_csv
 from scope.protocol import (
@@ -106,6 +106,17 @@ class ProtocolAndDspTests(unittest.TestCase):
         text = "".join(chr(b.value) for b in decoded)
         self.assertEqual(text, "STM32")
         self.assertTrue(all(b.framing_ok for b in decoded))
+
+        # Verify SPI Mode 0 decoding of W25Q64 JEDEC ID (TX 9F FF FF FF / RX FF EF 40 17) on CH4..CH7
+        spi_bytes = decode_spi(
+            (frame.samples_bits >> 4) & 1,
+            (frame.samples_bits >> 5) & 1,
+            (frame.samples_bits >> 6) & 1,
+            (frame.samples_bits >> 7) & 1,
+        )
+        self.assertEqual([b.mosi for b in spi_bytes], [0x9F, 0xFF, 0xFF, 0xFF])
+        self.assertEqual([b.miso for b in spi_bytes], [0xFF, 0xEF, 0x40, 0x17])
+        self.assertIn("Winbond W25Q64!", format_spi_summary(spi_bytes))
 
         # Verify streaming parser decodes LogicFrame round-trip
         wire = encode_logic_frame(seq=42, sample_rate_hz=500_000, samples_bits=frame.samples_bits)
