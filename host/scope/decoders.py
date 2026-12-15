@@ -32,6 +32,18 @@ class UARTByte:
         return f"0x{self.value:02X}"
 
 
+@dataclass(slots=True)
+class SPIByte:
+    start_idx: int
+    end_idx: int
+    mosi: int
+    miso: int
+
+    @property
+    def label(self) -> str:
+        return f"T:{self.mosi:02X}/R:{self.miso:02X}"
+
+
 def decode_i2c(scl: np.ndarray, sda: np.ndarray) -> List[I2CEvent]:
     """Decode I2C transactions from boolean/0-1 SCL and SDA sample arrays."""
     n = min(scl.size, sda.size)
@@ -167,3 +179,63 @@ def format_uart_summary(items: List[UARTByte]) -> str:
     ascii_chars = "".join(chr(b.value) if 32 <= b.value <= 126 else "." for b in items)
     hex_str = " ".join(f"{b.value:02X}" for b in items[:16])
     return f'UART: "{ascii_chars}"  [{hex_str}]'
+
+
+def decode_spi(
+    cs: np.ndarray,
+    sck: np.ndarray,
+    miso: np.ndarray,
+    mosi: np.ndarray,
+) -> List[SPIByte]:
+    """Decode SPI Mode 0 (CPOL=0, CPHA=0, MSB-first, active-low CS) bytes."""
+    n = min(cs.size, sck.size, miso.size, mosi.size)
+    if n < 8:
+        return []
+
+    out: List[SPIByte] = []
+    bit_cnt = 0
+    cur_mosi = 0
+    cur_miso = 0
+    byte_start = 0
+
+    prev_sck = int(sck[0])
+    for i in range(1, n):
+        c_cs = int(cs[i])
+        c_sck = int(sck[i])
+
+        if c_cs != 0:
+            # CS inactive high resets bit alignment
+            bit_cnt = 0
+            cur_mosi = 0
+            cur_miso = 0
+        elif prev_sck == 0 and c_sck == 1:
+            # Rising edge of SCK samples both MOSI & MISO (MSB first)
+            if bit_cnt == 0:
+                byte_start = i
+            cur_mosi = (cur_mosi << 1) | int(mosi[i])
+            cur_miso = (cur_miso << 1) | int(miso[i])
+            bit_cnt += 1
+            if bit_cnt == 8:
+                out.append(SPIByte(start_idx=byte_start, end_idx=i, mosi=cur_mosi, miso=cur_miso))
+                bit_cnt = 0
+                cur_mosi = 0
+                cur_miso = 0
+
+        prev_sck = c_sck
+
+    return out
+
+
+def format_spi_summary(items: List[SPIByte]) -> str:
+    if not items:
+        return "SPI: (no bytes)"
+    mosi_hex = " ".join(f"{b.mosi:02X}" for b in items[:8])
+    miso_hex = " ".join(f"{b.miso:02X}" for b in items[:8])
+    extra = ""
+    if len(items) >= 4 and items[0].mosi == 0x9F:
+        jedec = (items[1].miso << 16) | (items[2].miso << 8) | items[3].miso
+        if jedec == 0xEF4017:
+            extra = " (Winbond W25Q64!)"
+        elif jedec != 0xFFFFFF and jedec != 0x000000:
+            extra = f" (JEDEC=0x{jedec:06X})"
+    return f"SPI: TX[{mosi_hex}] RX[{miso_hex}]{extra}"

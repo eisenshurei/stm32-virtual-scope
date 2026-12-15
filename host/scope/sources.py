@@ -116,9 +116,39 @@ class MockLogicSource:
                 pos += spb
             pos += 0.5 * spb
 
+        # --- Synthesize SPI Mode 0 W25Q64 JEDEC ID (TX 9F FF FF FF / RX FF EF 40 17) on CH4..CH7 ---
+        spi_cs = np.ones(n, dtype=np.uint8)
+        spi_sck = np.zeros(n, dtype=np.uint8)
+        spi_miso = np.ones(n, dtype=np.uint8)
+        spi_mosi = np.ones(n, dtype=np.uint8)
+
+        spi_half = max(2, int(round(sr * 3.5e-6)))
+        s_cur = int(0.00060 * sr)
+        spi_tx = (0x9F, 0xFF, 0xFF, 0xFF)
+        spi_rx = (0xFF, 0xEF, 0x40, 0x17)
+
+        if s_cur + spi_half * 70 < n:
+            cs_start = s_cur
+            s_cur += spi_half * 2
+            for tx_b, rx_b in zip(spi_tx, spi_rx):
+                for bit_i in range(7, -1, -1):
+                    mb = (tx_b >> bit_i) & 1
+                    sb = (rx_b >> bit_i) & 1
+                    # Low half
+                    spi_sck[s_cur : s_cur + spi_half] = 0
+                    spi_mosi[s_cur : s_cur + spi_half] = mb
+                    spi_miso[s_cur : s_cur + spi_half] = sb
+                    s_cur += spi_half
+                    # High half (rising edge samples)
+                    spi_sck[s_cur : s_cur + spi_half] = 1
+                    spi_mosi[s_cur : s_cur + spi_half] = mb
+                    spi_miso[s_cur : s_cur + spi_half] = sb
+                    s_cur += spi_half
+            spi_cs[cs_start : s_cur + spi_half * 2] = 0
+
         # --- Synthesize ~50 kHz I2C OLED transaction (0x3C W, 0x00, 0x81, 0xCF) on CH0/CH1 ---
         half = max(2, int(round(sr * 10e-6)))
-        cur = int(0.00070 * sr)
+        cur = int(0.00095 * sr)
 
         def emit_state(c: int, d: int, length: int) -> None:
             nonlocal cur
@@ -146,15 +176,16 @@ class MockLogicSource:
         emit_state(1, 0, half)
         emit_state(1, 1, half)
 
-        # CH3: 10 kHz reference square wave; CH4..CH7 idle high
-        t_idx = np.arange(n)
-        ch3 = ((t_idx * 2 * 10_000) // sr) % 2
+        ch3 = np.ones(n, dtype=np.uint8)
         packed = (
             (scl & 1)
             | ((sda & 1) << 1)
             | ((uart & 1) << 2)
-            | ((ch3.astype(np.uint8) & 1) << 3)
-            | np.uint8(0xF0)
+            | ((ch3 & 1) << 3)
+            | ((spi_cs & 1) << 4)
+            | ((spi_sck & 1) << 5)
+            | ((spi_miso & 1) << 6)
+            | ((spi_mosi & 1) << 7)
         ).astype(np.uint8)
 
         wire = encode_logic_frame(self._seq, sr, packed)

@@ -38,6 +38,7 @@ C_SOURCES := \
 	src/scope_capture.c \
 	src/scope_logic.c \
 	src/oled_i2c.c \
+	src/w25q64_spi.c \
 	lib/FreeRTOS/tasks.c \
 	lib/FreeRTOS/queue.c \
 	lib/FreeRTOS/list.c \
@@ -51,6 +52,7 @@ C_SOURCES := \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_exti.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_gpio.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_rcc.c \
+	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_spi.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_tim.c \
 	lib/STM32F10x_StdPeriph_Driver/src/stm32f10x_usart.c
 

@@ -14,8 +14,10 @@ from PyQt6 import QtCore, QtWidgets
 
 from scope.decoders import (
     decode_i2c,
+    decode_spi,
     decode_uart,
     format_i2c_summary,
+    format_spi_summary,
     format_uart_summary,
 )
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
@@ -52,10 +54,10 @@ LOGIC_CH_NAMES = [
     "CH1 (PB9 / SDA)",
     "CH2 (PB10 / UART)",
     "CH3 (PB11)",
-    "CH4 (PB12)",
-    "CH5 (PB13)",
-    "CH6 (PB14)",
-    "CH7 (PB15)",
+    "CH4 (PB12 / CS)",
+    "CH5 (PB13 / SCK)",
+    "CH6 (PB14 / MISO)",
+    "CH7 (PB15 / MOSI)",
 ]
 LOGIC_CH_COLORS = [
     "#38bdf8",
@@ -118,7 +120,7 @@ class ScopeWindow(QtWidgets.QMainWindow):
         row1.addWidget(QtWidgets.QLabel("Mode:"))
         self.mode_combo = QtWidgets.QComboBox()
         self.mode_combo.addItem("Oscilloscope (CH1)", MODE_OSC)
-        self.mode_combo.addItem("Logic 8-CH (I2C/UART Demo)", MODE_LOGIC_DEMO)
+        self.mode_combo.addItem("Logic 8-CH (I2C/UART/SPI)", MODE_LOGIC_DEMO)
         self.mode_combo.addItem("Logic 8-CH (Passive)", MODE_LOGIC_PASSIVE)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         row1.addWidget(self.mode_combo)
@@ -240,12 +242,17 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.decode_i2c_chk.setChecked(True)
         logic_ctrl.addWidget(self.decode_i2c_chk)
 
-        logic_ctrl.addSpacing(14)
-        self.decode_uart_chk = QtWidgets.QCheckBox("Decode UART (CH2 @ 115200 8N1)")
+        logic_ctrl.addSpacing(10)
+        self.decode_uart_chk = QtWidgets.QCheckBox("UART (CH2)")
         self.decode_uart_chk.setChecked(True)
         logic_ctrl.addWidget(self.decode_uart_chk)
 
-        logic_ctrl.addSpacing(14)
+        logic_ctrl.addSpacing(10)
+        self.decode_spi_chk = QtWidgets.QCheckBox("SPI (CH4-7: CS/SCK/MISO/MOSI)")
+        self.decode_spi_chk.setChecked(True)
+        logic_ctrl.addWidget(self.decode_spi_chk)
+
+        logic_ctrl.addSpacing(10)
         self.logic_cursor_chk = QtWidgets.QCheckBox("Time Cursors (Δt)")
         self.logic_cursor_chk.setChecked(False)
         self.logic_cursor_chk.toggled.connect(self._on_logic_cursors_toggled)
@@ -729,6 +736,21 @@ class ScopeWindow(QtWidgets.QMainWindow):
                 short_lbl = chr(b.value) if 32 <= b.value <= 126 else f"{b.value:02X}"
                 txt = pg.TextItem(short_lbl, color="#fbbf24" if b.framing_ok else "#f87171", anchor=(0.5, 0.5))
                 txt.setPos(mid_t, y_uart)
+                self.logic_plot.addItem(txt)
+                self._logic_annotations.append(txt)
+
+        if self.decode_spi_chk.isChecked():
+            spi_cs = (bits >> 4) & 1
+            spi_sck = (bits >> 5) & 1
+            spi_miso = (bits >> 6) & 1
+            spi_mosi = (bits >> 7) & 1
+            spi_bytes = decode_spi(spi_cs, spi_sck, spi_miso, spi_mosi)
+            summaries.append(format_spi_summary(spi_bytes))
+            y_spi = 1 * 1.45 + 1.05  # above MISO/MOSI rows
+            for sb in spi_bytes[:16]:
+                mid_t = 0.5 * (t_ms[sb.start_idx] + t_ms[sb.end_idx])
+                txt = pg.TextItem(sb.label, color="#fb7185", anchor=(0.5, 0.5))
+                txt.setPos(mid_t, y_spi)
                 self.logic_plot.addItem(txt)
                 self._logic_annotations.append(txt)
 

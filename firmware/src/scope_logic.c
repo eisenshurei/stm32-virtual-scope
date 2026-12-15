@@ -3,6 +3,7 @@
 #include "scope_capture.h"
 #include "scope_protocol.h"
 #include "oled_i2c.h"
+#include "w25q64_spi.h"
 #include "stm32f10x.h"
 #include "task.h"
 
@@ -50,13 +51,16 @@ static void configure_demo_pins(void)
 {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
+    /* CH3 (PB11): idle pull-up input */
     GPIO_InitTypeDef gpio;
-    gpio.GPIO_Pin = GPIO_Pin_11 | GPIO_Pin_12 | GPIO_Pin_13 | GPIO_Pin_14 | GPIO_Pin_15;
+    gpio.GPIO_Pin = GPIO_Pin_11;
     gpio.GPIO_Mode = GPIO_Mode_IPU;
     GPIO_Init(GPIOB, &gpio);
 
+    /* CH0/CH1 (PB8/PB9): I2C OLED; CH2 (PB10): USART3 TX; CH4..CH7 (PB12..PB15): SPI2 W25Q64 */
     oled_bus_prepare();
     usart3_demo_init();
+    w25q64_spi_init();
 }
 
 uint32_t scope_logic_set_rate(uint32_t sample_rate_hz)
@@ -194,8 +198,9 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
     TIM_Cmd(TIM2, ENABLE);
 
     if (emit_demo_bus) {
-        delay_short_us(120u);
+        delay_short_us(80u);
 
+        /* 1) Burst 5 bytes "STM32" on hardware USART3 (CH2/PB10, 115200 bps, ~434 us) */
         static const char msg[] = "STM32";
         for (uint32_t i = 0; i < 5u; i++) {
             while (USART_GetFlagStatus(USART3, USART_FLAG_TXE) == RESET) {}
@@ -203,6 +208,12 @@ int scope_logic_capture_block(uint8_t *buf, uint16_t count, int emit_demo_bus, S
         }
         while (USART_GetFlagStatus(USART3, USART_FLAG_TC) == RESET) {}
 
+        /* 2) Hardware SPI2 JEDEC ID read on W25Q64 (CH4..CH7 / PB12..PB15, ~235 us) */
+        delay_short_us(30u);
+        (void)w25q64_read_jedec_id();
+
+        /* 3) Real SSD1306 OLED I2C transaction (CH0..CH1 / PB8..PB9, ~800 us) */
+        delay_short_us(30u);
         oled_emit_probe_transaction();
     }
 
