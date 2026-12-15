@@ -9,6 +9,7 @@ static volatile uint8_t s_rx_tail = 0;
 
 static TaskHandle_t s_cmd_task = NULL;
 static SemaphoreHandle_t s_dma_sem = NULL;
+static SemaphoreHandle_t s_tx_sem  = NULL;
 
 void it_register_cmd_task(TaskHandle_t task_handle)
 {
@@ -18,6 +19,11 @@ void it_register_cmd_task(TaskHandle_t task_handle)
 void it_register_dma_sem(SemaphoreHandle_t sem_handle)
 {
     s_dma_sem = sem_handle;
+}
+
+void it_register_tx_sem(SemaphoreHandle_t sem_handle)
+{
+    s_tx_sem = sem_handle;
 }
 
 void NMI_Handler(void) {}
@@ -70,6 +76,19 @@ void DMA1_Channel2_IRQHandler(void)
         DMA_ITConfig(DMA1_Channel2, DMA_IT_TC, DISABLE);
         if (s_dma_sem != NULL) {
             xSemaphoreGiveFromISR(s_dma_sem, &woken);
+        }
+    }
+    portYIELD_FROM_ISR(woken);
+}
+
+void DMA1_Channel4_IRQHandler(void)
+{
+    BaseType_t woken = pdFALSE;
+    if (DMA_GetITStatus(DMA1_IT_TC4) != RESET) {
+        DMA_ClearITPendingBit(DMA1_IT_TC4);
+        DMA_ITConfig(DMA1_Channel4, DMA_IT_TC, DISABLE);
+        if (s_tx_sem != NULL) {
+            xSemaphoreGiveFromISR(s_tx_sem, &woken);
         }
     }
     portYIELD_FROM_ISR(woken);

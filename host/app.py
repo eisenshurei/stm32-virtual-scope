@@ -19,6 +19,7 @@ from scope.decoders import (
     format_uart_summary,
 )
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
+from scope.exporter import export_analog_csv, export_logic_csv
 from scope.protocol import (
     MODE_LOGIC_DEMO,
     MODE_LOGIC_PASSIVE,
@@ -79,6 +80,9 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self._serial: Optional[SerialSource] = None
         self._serial_queue: queue.Queue[ScopeFrame] = queue.Queue(maxsize=32)
         self._logic_annotations: List[pg.TextItem] = []
+        self._last_frame: Optional[ScopeFrame] = None
+        self._last_osc_base_text = "Waiting for frames..."
+        self._last_logic_base_text = "Waiting for frames..."
 
         self._build_ui()
         self._refresh_ports()
@@ -151,6 +155,10 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.shot_btn.clicked.connect(self._save_screenshot)
         row1.addWidget(self.shot_btn)
 
+        self.csv_btn = QtWidgets.QPushButton("Export CSV")
+        self.csv_btn.clicked.connect(self._export_csv)
+        row1.addWidget(self.csv_btn)
+
         row1.addStretch(1)
         root.addLayout(row1)
 
@@ -200,6 +208,12 @@ class ScopeWindow(QtWidgets.QMainWindow):
         self.fft_chk.setChecked(True)
         self.fft_chk.toggled.connect(self._on_fft_toggled)
         osc_ctrl.addWidget(self.fft_chk)
+
+        osc_ctrl.addSpacing(10)
+        self.osc_cursor_chk = QtWidgets.QCheckBox("Cursors (Δt / ΔV)")
+        self.osc_cursor_chk.setChecked(False)
+        self.osc_cursor_chk.toggled.connect(self._on_osc_cursors_toggled)
+        osc_ctrl.addWidget(self.osc_cursor_chk)
         osc_ctrl.addStretch(1)
         self.ctrl_stack.addWidget(osc_ctrl_w)
 
@@ -217,8 +231,14 @@ class ScopeWindow(QtWidgets.QMainWindow):
         logic_ctrl.addWidget(self.decode_uart_chk)
 
         logic_ctrl.addSpacing(14)
+        self.logic_cursor_chk = QtWidgets.QCheckBox("Time Cursors (Δt)")
+        self.logic_cursor_chk.setChecked(False)
+        self.logic_cursor_chk.toggled.connect(self._on_logic_cursors_toggled)
+        logic_ctrl.addWidget(self.logic_cursor_chk)
+
+        logic_ctrl.addSpacing(10)
         logic_ctrl.addWidget(
-            QtWidgets.QLabel("Tip: Mouse wheel zooms X-axis; drag to pan decoded bubbles.")
+            QtWidgets.QLabel("Tip: Drag dashed cursors to measure pulse width / period.")
         )
         logic_ctrl.addStretch(1)
         self.ctrl_stack.addWidget(logic_ctrl_w)
@@ -244,6 +264,18 @@ class ScopeWindow(QtWidgets.QMainWindow):
             pos=1.65, angle=0, pen=pg.mkPen("#f59e0b", width=1, style=QtCore.Qt.PenStyle.DashLine)
         )
         self.time_plot.addItem(self.trig_line)
+
+        # Interactive Oscilloscope Cursors (T1/T2 vertical, V1/V2 horizontal)
+        t_pen = pg.mkPen("#22d3ee", width=1.4, style=QtCore.Qt.PenStyle.DashDotLine)
+        v_pen = pg.mkPen("#f472b6", width=1.4, style=QtCore.Qt.PenStyle.DashDotLine)
+        self.osc_t1 = pg.InfiniteLine(pos=1.0, angle=90, movable=True, pen=t_pen, label="T1={value:.3f}ms")
+        self.osc_t2 = pg.InfiniteLine(pos=2.0, angle=90, movable=True, pen=t_pen, label="T2={value:.3f}ms")
+        self.osc_v1 = pg.InfiniteLine(pos=0.5, angle=0, movable=True, pen=v_pen, label="V1={value:.2f}V")
+        self.osc_v2 = pg.InfiniteLine(pos=2.8, angle=0, movable=True, pen=v_pen, label="V2={value:.2f}V")
+        for cur in (self.osc_t1, self.osc_t2, self.osc_v1, self.osc_v2):
+            cur.setVisible(False)
+            cur.sigPositionChanged.connect(self._refresh_readout_bar)
+            self.time_plot.addItem(cur)
         osc_lay.addWidget(self.time_plot, stretch=3)
 
         self.fft_plot = pg.PlotWidget(title="FFT Spectrum (Hann Window)")
@@ -275,6 +307,15 @@ class ScopeWindow(QtWidgets.QMainWindow):
         for ch in range(8):
             curve = self.logic_plot.plot(pen=pg.mkPen(LOGIC_CH_COLORS[ch], width=1.8))
             self.logic_curves.append(curve)
+
+        # Interactive Logic Time Cursors (T1/T2 vertical)
+        lt_pen = pg.mkPen("#22d3ee", width=1.4, style=QtCore.Qt.PenStyle.DashDotLine)
+        self.logic_t1 = pg.InfiniteLine(pos=0.5, angle=90, movable=True, pen=lt_pen, label="T1={value:.3f}ms")
+        self.logic_t2 = pg.InfiniteLine(pos=1.0, angle=90, movable=True, pen=lt_pen, label="T2={value:.3f}ms")
+        for cur in (self.logic_t1, self.logic_t2):
+            cur.setVisible(False)
+            cur.sigPositionChanged.connect(self._refresh_readout_bar)
+            self.logic_plot.addItem(cur)
         logic_lay.addWidget(self.logic_plot, stretch=1)
         self.view_stack.addWidget(logic_page)
 
@@ -436,6 +477,52 @@ class ScopeWindow(QtWidgets.QMainWindow):
     def _on_fft_toggled(self, checked: bool) -> None:
         self.fft_plot.setVisible(checked)
 
+    def _on_osc_cursors_toggled(self, checked: bool) -> None:
+        for cur in (self.osc_t1, self.osc_t2, self.osc_v1, self.osc_v2):
+            cur.setVisible(checked)
+        self._refresh_readout_bar()
+
+    def _on_logic_cursors_toggled(self, checked: bool) -> None:
+        for cur in (self.logic_t1, self.logic_t2):
+            cur.setVisible(checked)
+        self._refresh_readout_bar()
+
+    def _cursor_suffix(self) -> str:
+        if not self._is_logic_mode() and self.osc_cursor_chk.isChecked():
+            dt_ms = abs(self.osc_t2.value() - self.osc_t1.value())
+            dv = abs(self.osc_v2.value() - self.osc_v1.value())
+            inv_t = f"{1000.0 / dt_ms:.1f} Hz" if dt_ms > 1e-6 else "-- Hz"
+            return f"   ||   Δt: {dt_ms:.3f} ms ({inv_t})  |  ΔV: {dv:.3f} V"
+        if self._is_logic_mode() and self.logic_cursor_chk.isChecked():
+            dt_ms = abs(self.logic_t2.value() - self.logic_t1.value())
+            inv_t = f"{1000.0 / dt_ms:.1f} Hz" if dt_ms > 1e-6 else "-- Hz"
+            return f"   ||   Δt: {dt_ms:.3f} ms ({inv_t})"
+        return ""
+
+    def _refresh_readout_bar(self) -> None:
+        base = self._last_logic_base_text if self._is_logic_mode() else self._last_osc_base_text
+        self.meas_label.setText(base + self._cursor_suffix())
+
+    def _export_csv(self) -> None:
+        if self._last_frame is None:
+            self.statusBar().showMessage("No captured frame to export yet.", 3000)
+            return
+        out_dir = Path(__file__).resolve().parent.parent / "docs" / "exports"
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        if isinstance(self._last_frame, AnalogFrame):
+            out = export_analog_csv(
+                out_dir / f"osc_{ts}.csv",
+                self._last_frame.sample_rate_hz,
+                raw_to_volts(self._last_frame.samples_raw),
+            )
+        else:
+            out = export_logic_csv(
+                out_dir / f"logic_{ts}.csv",
+                self._last_frame.sample_rate_hz,
+                self._last_frame.samples_bits,
+            )
+        self.statusBar().showMessage(f"Exported CSV: {out}", 5000)
+
     def _toggle_run(self) -> None:
         self._running = not self._running
         self.run_btn.setText("Pause" if self._running else "Run")
@@ -483,8 +570,10 @@ class ScopeWindow(QtWidgets.QMainWindow):
             self._single_armed = False
 
         if isinstance(frame, AnalogFrame):
+            self._last_frame = frame
             self._render_analog_frame(frame)
         else:
+            self._last_frame = frame
             self._render_logic_frame(frame)
 
     def _update_fps_and_drops(self, seq: int) -> int:
@@ -529,12 +618,13 @@ class ScopeWindow(QtWidgets.QMainWindow):
         meas = compute_measurements(volts, frame.sample_rate_hz)
         freq_str = f"{meas.freq_hz:8.1f} Hz" if meas.freq_hz is not None else "     -- Hz"
         trig_str = "LOCKED" if triggered else ("FREE" if not self.trig_chk.isChecked() else "AUTO")
-        self.meas_label.setText(
+        self._last_osc_base_text = (
             f"Freq: {freq_str}  |  Vpp: {meas.v_pp:.3f} V  |  "
             f"Vmax: {meas.v_max:.3f} V  |  Vmin: {meas.v_min:.3f} V  |  "
             f"Vavg: {meas.v_avg:.3f} V  |  Trig: {trig_str}  |  "
             f"FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
         )
+        self._refresh_readout_bar()
 
     def _clear_logic_annotations(self) -> None:
         for item in self._logic_annotations:
@@ -588,7 +678,8 @@ class ScopeWindow(QtWidgets.QMainWindow):
                 self._logic_annotations.append(txt)
 
         meta = f"Rate: {frame.sample_rate_hz // 1000} kSps  |  Samples: {n}  |  FPS: {self._current_fps:4.1f}  |  Drop: {dropped}"
-        self.meas_label.setText("   |   ".join(summaries + [meta]))
+        self._last_logic_base_text = "   |   ".join(summaries + [meta])
+        self._refresh_readout_bar()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._disconnect_serial()

@@ -15,10 +15,12 @@ void DebugMon_Handler(void);
 void USART1_IRQHandler(void);
 void DMA1_Channel1_IRQHandler(void);
 void DMA1_Channel2_IRQHandler(void);
+void DMA1_Channel4_IRQHandler(void);
 
 /* Bind RTOS synchronization objects used by ISRs */
 void it_register_cmd_task(TaskHandle_t task_handle);
 void it_register_dma_sem(SemaphoreHandle_t sem_handle);
+void it_register_tx_sem(SemaphoreHandle_t sem_handle);
 
 /* Pop one byte from USART1 RX ring buffer. Returns 1 if available, 0 if empty. */
 int usart1_rx_pop(uint8_t *out);

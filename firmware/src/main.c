@@ -11,21 +11,30 @@
 #include "oled_i2c.h"
 
 /*
- * v1.0 FreeRTOS Dual-Mode Virtual Instrument Firmware for STM32F103C8T6:
- * - CmdTask (prio 3): woken by USART1 RX ISR notification; parses binary host commands,
- *   updates shared config atomically, and notifies OledTask + CaptureTxTask.
+ * v1.1 FreeRTOS Zero-Copy DMA Dual-Mode Virtual Instrument Firmware (STM32F103C8T6):
+ * - CmdTask (prio 3): woken by USART1 RX ISR notification; parses binary host commands.
  * - CaptureTxTask (prio 2): runs TIM2+DMA1_Ch1 (ADC) or TIM2+DMA1_Ch2 (8-CH Logic) using
- *   DMA TC interrupt + binary semaphore (zero busy-waiting), protects PB8/PB9 with I2C mutex,
- *   and streams CRC-16 binary frames at 921600 bps.
+ *   DMA TC binary semaphore, then transmits the entire CRC-16 frame via USART1 TX DMA1_Ch4
+ *   + TC binary semaphore (zero-copy, zero CPU busy-wait for both capture AND transmit!).
  * - OledTask (prio 1): updates 0.96" SSD1306 OLED (mode, rate, live FreeRTOS heap free)
- *   safely via g_i2c_bus_mutex (skipped in passive logic mode to keep PB8/PB9 high-Z input).
+ *   safely via g_i2c_bus_mutex.
  */
 
-/* Shared 2048-byte DMA capture buffer */
-static union {
-    uint16_t adc[SCOPE_CAPTURE_SAMPLES];
-    uint8_t  logic[SCOPE_LOGIC_SAMPLES];
-} s_cap_buf;
+/* Zero-copy aligned TX/capture frame buffer:
+ * _pad[2] puts payload strictly on a 4-byte boundary while header[0..9] + payload + crc[2]
+ * sit contiguously in RAM for single-shot DMA1_Channel4 UART transmission.
+ */
+typedef struct {
+    uint8_t _pad[2];
+    uint8_t header[10];
+    union {
+        uint16_t adc[SCOPE_CAPTURE_SAMPLES];   /* 2048 bytes */
+        uint8_t  logic[SCOPE_LOGIC_SAMPLES];   /* 2048 bytes */
+    } payload;
+    uint8_t crc[2];
+} scope_frame_buf_t;
+
+static scope_frame_buf_t s_frame;
 
 typedef struct {
     uint8_t  mode;
@@ -51,6 +60,7 @@ static scope_state_t s_state = {
 };
 
 static SemaphoreHandle_t g_dma_done_sem  = NULL;
+static SemaphoreHandle_t g_tx_done_sem   = NULL;
 static SemaphoreHandle_t g_i2c_bus_mutex = NULL;
 static QueueHandle_t     g_oled_queue    = NULL;
 static TaskHandle_t      g_cmd_task      = NULL;
@@ -79,6 +89,7 @@ static void led_toggle(void)
 static void usart1_init(uint32_t baudrate)
 {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_USART1, ENABLE);
+    RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
 
     GPIO_InitTypeDef gpio;
     gpio.GPIO_Pin = GPIO_Pin_9;
@@ -100,6 +111,7 @@ static void usart1_init(uint32_t baudrate)
     USART_Init(USART1, &usart);
 
     USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
+    USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);
 
     /* Priority 6 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY (5) */
     NVIC_InitTypeDef nvic;
@@ -109,64 +121,71 @@ static void usart1_init(uint32_t baudrate)
     nvic.NVIC_IRQChannelCmd = ENABLE;
     NVIC_Init(&nvic);
 
+    /* DMA1_Channel4 handles USART1_TX */
+    nvic.NVIC_IRQChannel = DMA1_Channel4_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 6;
+    nvic.NVIC_IRQChannelSubPriority = 0;
+    nvic.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&nvic);
+
     USART_Cmd(USART1, ENABLE);
 }
 
-static void usart1_send_byte(uint8_t b)
+static void usart1_tx_dma_block(const uint8_t *data, uint16_t len)
 {
-    while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET) {}
-    USART_SendData(USART1, b);
+    DMA_Cmd(DMA1_Channel4, DISABLE);
+    DMA_ITConfig(DMA1_Channel4, DMA_IT_TC, DISABLE);
+    DMA_ClearFlag(DMA1_FLAG_GL4);
+    (void)xSemaphoreTake(g_tx_done_sem, 0);
+
+    DMA_InitTypeDef dma;
+    DMA_StructInit(&dma);
+    dma.DMA_PeripheralBaseAddr = (uint32_t)&USART1->DR;
+    dma.DMA_MemoryBaseAddr = (uint32_t)data;
+    dma.DMA_DIR = DMA_DIR_PeripheralDST;
+    dma.DMA_BufferSize = len;
+    dma.DMA_PeripheralInc = DMA_PeripheralInc_Disable;
+    dma.DMA_MemoryInc = DMA_MemoryInc_Enable;
+    dma.DMA_PeripheralDataSize = DMA_PeripheralDataSize_Byte;
+    dma.DMA_MemoryDataSize = DMA_MemoryDataSize_Byte;
+    dma.DMA_Mode = DMA_Mode_Normal;
+    dma.DMA_Priority = DMA_Priority_Medium;
+    dma.DMA_M2M = DMA_M2M_Disable;
+    DMA_Init(DMA1_Channel4, &dma);
+
+    DMA_ClearITPendingBit(DMA1_IT_TC4);
+    DMA_ITConfig(DMA1_Channel4, DMA_IT_TC, ENABLE);
+    DMA_Cmd(DMA1_Channel4, ENABLE);
+
+    /* Block cleanly while DMA1_Ch4 streams the frame (~22 ms @ 921600 bps) */
+    (void)xSemaphoreTake(g_tx_done_sem, pdMS_TO_TICKS(500));
+
+    DMA_ITConfig(DMA1_Channel4, DMA_IT_TC, DISABLE);
+    DMA_Cmd(DMA1_Channel4, DISABLE);
+    DMA_ClearFlag(DMA1_FLAG_TC4);
 }
 
-static void send_frame_header(uint8_t frame_type, uint8_t seq, uint32_t sample_rate_hz,
-                              uint16_t count, uint16_t *crc_out)
+static void transmit_framed_payload(uint8_t frame_type, uint8_t seq, uint32_t sample_rate_hz,
+                                    uint16_t count, uint16_t payload_bytes)
 {
-    uint8_t hdr[8];
-    hdr[0] = frame_type;
-    hdr[1] = seq;
-    hdr[2] = (uint8_t)(sample_rate_hz & 0xFFu);
-    hdr[3] = (uint8_t)((sample_rate_hz >> 8) & 0xFFu);
-    hdr[4] = (uint8_t)((sample_rate_hz >> 16) & 0xFFu);
-    hdr[5] = (uint8_t)((sample_rate_hz >> 24) & 0xFFu);
-    hdr[6] = (uint8_t)(count & 0xFFu);
-    hdr[7] = (uint8_t)((count >> 8) & 0xFFu);
+    s_frame.header[0] = SCOPE_SOF_TX_0;
+    s_frame.header[1] = SCOPE_SOF_TX_1;
+    s_frame.header[2] = frame_type;
+    s_frame.header[3] = seq;
+    s_frame.header[4] = (uint8_t)(sample_rate_hz & 0xFFu);
+    s_frame.header[5] = (uint8_t)((sample_rate_hz >> 8) & 0xFFu);
+    s_frame.header[6] = (uint8_t)((sample_rate_hz >> 16) & 0xFFu);
+    s_frame.header[7] = (uint8_t)((sample_rate_hz >> 24) & 0xFFu);
+    s_frame.header[8] = (uint8_t)(count & 0xFFu);
+    s_frame.header[9] = (uint8_t)((count >> 8) & 0xFFu);
 
-    *crc_out = scope_crc16_buffer(hdr, sizeof(hdr));
+    /* CRC covers header[2..9] + contiguous payload_bytes */
+    uint16_t crc = scope_crc16_buffer(&s_frame.header[2], 8u + (uint32_t)payload_bytes);
+    uint8_t *crc_pos = &s_frame.payload.logic[payload_bytes];
+    crc_pos[0] = (uint8_t)(crc & 0xFFu);
+    crc_pos[1] = (uint8_t)((crc >> 8) & 0xFFu);
 
-    usart1_send_byte(SCOPE_SOF_TX_0);
-    usart1_send_byte(SCOPE_SOF_TX_1);
-    for (uint32_t i = 0; i < sizeof(hdr); i++) {
-        usart1_send_byte(hdr[i]);
-    }
-}
-
-static void send_analog_frame(uint8_t seq, uint32_t sample_rate_hz, const uint16_t *samples, uint16_t count)
-{
-    uint16_t crc = 0;
-    send_frame_header(SCOPE_FRAME_ANALOG, seq, sample_rate_hz, count, &crc);
-    for (uint16_t i = 0; i < count; i++) {
-        uint8_t lo = (uint8_t)(samples[i] & 0xFFu);
-        uint8_t hi = (uint8_t)((samples[i] >> 8) & 0xFFu);
-        crc = scope_crc16_update(crc, lo);
-        crc = scope_crc16_update(crc, hi);
-        usart1_send_byte(lo);
-        usart1_send_byte(hi);
-    }
-    usart1_send_byte((uint8_t)(crc & 0xFFu));
-    usart1_send_byte((uint8_t)((crc >> 8) & 0xFFu));
-}
-
-static void send_logic_frame(uint8_t seq, uint32_t sample_rate_hz, const uint8_t *samples, uint16_t count)
-{
-    uint16_t crc = 0;
-    send_frame_header(SCOPE_FRAME_LOGIC, seq, sample_rate_hz, count, &crc);
-    for (uint16_t i = 0; i < count; i++) {
-        uint8_t b = samples[i];
-        crc = scope_crc16_update(crc, b);
-        usart1_send_byte(b);
-    }
-    usart1_send_byte((uint8_t)(crc & 0xFFu));
-    usart1_send_byte((uint8_t)((crc >> 8) & 0xFFu));
+    usart1_tx_dma_block(s_frame.header, (uint16_t)(10u + payload_bytes + 2u));
 }
 
 /* Lightweight unsigned integer append to avoid pulling heavy printf into Flash */
@@ -207,7 +226,6 @@ static void vCmdTask(void *arg)
     scope_cmd_parser_init(&parser);
 
     for (;;) {
-        /* Block until USART1 RX ISR notifies us (or periodic check every 50 ms) */
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
 
         uint8_t rx_byte;
@@ -275,7 +293,7 @@ static void vCmdTask(void *arg)
     }
 }
 
-/* ---------------- Task 2: Capture & Binary Stream TX (Medium Priority) ---------------- */
+/* ---------------- Task 2: Capture & Zero-Copy DMA Stream TX (Medium Priority) ---------------- */
 static void vCaptureTxTask(void *arg)
 {
     (void)arg;
@@ -292,7 +310,6 @@ static void vCaptureTxTask(void *arg)
         taskEXIT_CRITICAL();
 
         if (!snap.continuous && !snap.single_req) {
-            /* Stopped: block cleanly until CmdTask wakes us */
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
         }
@@ -301,29 +318,27 @@ static void vCaptureTxTask(void *arg)
             if (snap.hw_dirty) {
                 scope_capture_set_rate(snap.osc_rate_hz);
             }
-            if (scope_capture_block(s_cap_buf.adc, SCOPE_CAPTURE_SAMPLES, g_dma_done_sem)) {
-                send_analog_frame(seq++, scope_capture_get_rate(), s_cap_buf.adc, SCOPE_CAPTURE_SAMPLES);
+            if (scope_capture_block(s_frame.payload.adc, SCOPE_CAPTURE_SAMPLES, g_dma_done_sem)) {
+                transmit_framed_payload(SCOPE_FRAME_ANALOG, seq++, scope_capture_get_rate(),
+                                        SCOPE_CAPTURE_SAMPLES, SCOPE_CAPTURE_SAMPLES * 2u);
                 led_toggle();
             }
         } else {
             int demo = (snap.mode == SCOPE_MODE_LOGIC_DEMO) ? 1 : 0;
-            /* Acquire PB8/PB9 I2C bus mutex so OledTask never collides during logic capture */
             if (xSemaphoreTake(g_i2c_bus_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
                 if (snap.hw_dirty) {
                     scope_logic_set_rate(snap.logic_rate_hz);
                 }
-                int ok = scope_logic_capture_block(s_cap_buf.logic, SCOPE_LOGIC_SAMPLES, demo, g_dma_done_sem);
+                int ok = scope_logic_capture_block(s_frame.payload.logic, SCOPE_LOGIC_SAMPLES, demo, g_dma_done_sem);
                 xSemaphoreGive(g_i2c_bus_mutex);
 
                 if (ok) {
-                    send_logic_frame(seq++, scope_logic_get_rate(), s_cap_buf.logic, SCOPE_LOGIC_SAMPLES);
+                    transmit_framed_payload(SCOPE_FRAME_LOGIC, seq++, scope_logic_get_rate(),
+                                            SCOPE_LOGIC_SAMPLES, SCOPE_LOGIC_SAMPLES);
                     led_toggle();
                 }
             }
         }
-
-        /* Yield briefly so lower-priority OledTask gets scheduled cleanly */
-        taskYIELD();
     }
 }
 
@@ -339,7 +354,6 @@ static void vOledTask(void *arg)
             cur = incoming;
         }
 
-        /* Never drive PB8/PB9 in passive logic mode (pins are user inputs) */
         if (cur.mode == SCOPE_MODE_LOGIC) {
             continue;
         }
@@ -358,7 +372,7 @@ static void vOledTask(void *arg)
         p = line2;
         p = append_str(p, "HEAP: ");
         p = append_u32(p, (uint32_t)xPortGetFreeHeapSize());
-        (void)append_str(p, "B");
+        (void)append_str(p, "B DMA");
 
         if (xSemaphoreTake(g_i2c_bus_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
             oled_draw_line(1u, line1);
@@ -368,7 +382,6 @@ static void vOledTask(void *arg)
     }
 }
 
-/* FreeRTOS safety hooks */
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
     (void)xTask;
@@ -385,7 +398,6 @@ void vApplicationMallocFailedHook(void)
 
 int main(void)
 {
-    /* FreeRTOS Cortex-M3 requirement: 4 preemption bits, 0 subpriority bits */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
 
     led_init();
@@ -396,14 +408,17 @@ int main(void)
     scope_capture_init(100000u);
 
     g_dma_done_sem  = xSemaphoreCreateBinary();
+    g_tx_done_sem   = xSemaphoreCreateBinary();
     g_i2c_bus_mutex = xSemaphoreCreateMutex();
     g_oled_queue    = xQueueCreate(1u, sizeof(oled_msg_t));
 
     configASSERT(g_dma_done_sem != NULL);
+    configASSERT(g_tx_done_sem != NULL);
     configASSERT(g_i2c_bus_mutex != NULL);
     configASSERT(g_oled_queue != NULL);
 
     it_register_dma_sem(g_dma_done_sem);
+    it_register_tx_sem(g_tx_done_sem);
 
     BaseType_t ok = pdPASS;
     ok &= xTaskCreate(vCmdTask,       "Cmd",   256u, NULL, tskIDLE_PRIORITY + 3u, &g_cmd_task);
@@ -414,7 +429,5 @@ int main(void)
     it_register_cmd_task(g_cmd_task);
 
     vTaskStartScheduler();
-
-    /* Should never reach here */
     for (;;) {}
 }

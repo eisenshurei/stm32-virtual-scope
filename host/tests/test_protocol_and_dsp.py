@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -9,6 +11,7 @@ import numpy as np
 
 from scope.decoders import decode_i2c, decode_uart
 from scope.dsp import compute_fft, compute_measurements, raw_to_volts, slice_triggered
+from scope.exporter import export_analog_csv, export_logic_csv
 from scope.protocol import FrameParser, LogicFrame, crc16_ccitt, encode_analog_frame, encode_logic_frame
 from scope.sources import MockLogicSource, MockSource, _port_priority
 
@@ -103,6 +106,20 @@ class ProtocolAndDspTests(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertIsInstance(got[0], LogicFrame)
         self.assertEqual(got[0].seq, 42)
+
+    def test_csv_exporters_write_valid_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a_path = export_analog_csv(Path(td) / "osc.csv", 100_000, np.array([0.0, 1.65, 3.3]))
+            a_lines = a_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(a_lines[0], "index,time_ms,voltage_v")
+            self.assertEqual(len(a_lines), 4)
+            self.assertIn("1.65000", a_lines[2])
+
+            l_path = export_logic_csv(Path(td) / "logic.csv", 500_000, np.array([0x05, 0xAA], dtype=np.uint8))
+            l_lines = l_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertTrue(l_lines[0].startswith("index,time_ms,ch0_pb8"))
+            self.assertEqual(len(l_lines), 3)
+            self.assertTrue(l_lines[1].endswith(",1,0,1,0,0,0,0,0"))
 
 
 if __name__ == "__main__":
