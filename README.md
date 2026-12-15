@@ -1,7 +1,7 @@
 # STM32 Virtual Scope & Logic Analyzer
 
-[![CI](https://github.com/shirleychan0428/stm32-virtual-scope/actions/workflows/ci.yml/badge.svg)](https://github.com/shirleychan0428/stm32-virtual-scope/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/shirleychan0428/stm32-virtual-scope)](https://github.com/shirleychan0428/stm32-virtual-scope/releases)
+[![CI](https://github.com/eisenshurei/stm32-virtual-scope/actions/workflows/ci.yml/badge.svg)](https://github.com/eisenshurei/stm32-virtual-scope/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/eisenshurei/stm32-virtual-scope)](https://github.com/eisenshurei/stm32-virtual-scope/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A portable, dual-mode PC virtual instrument (**12-bit Oscilloscope with Hardware 25% Pre-Trigger + 8-Channel Logic Analyzer with Simultaneous I2C / UART / SPI Decoders**) built on **STM32F103C8T6 (FreeRTOS V11.1.0 + SPL + `arm-none-eabi-gcc`)** and **Python (PyQt6 + PyQtGraph)**.
@@ -93,7 +93,7 @@ flowchart LR
 
 ### 1. Build & Flash Firmware
 
-Requires `arm-none-eabi-gcc`, GNU `make`, and `pyocd` (or flash the prebuilt `stm32-virtual-scope.hex` from [Releases](https://github.com/shirleychan0428/stm32-virtual-scope/releases)).
+Requires `arm-none-eabi-gcc`, GNU `make`, and `pyocd` (or flash the prebuilt `stm32-virtual-scope.hex` from [Releases](https://github.com/eisenshurei/stm32-virtual-scope/releases)).
 
 ```bash
 cd firmware
